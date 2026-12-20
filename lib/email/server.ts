@@ -1,13 +1,18 @@
 import "server-only";
 
+import { createHash } from "node:crypto";
+
 import { createAdminClient } from "@/lib/supabase/admin";
 import { getEmailProvider } from "./index";
 import {
+  executeAdminRetailerSignupNotification,
+  executeAdminWorkerSignupNotification,
   executeRetailerReminderJob,
   executeRetailerWelcomeEmail,
   executeWorkerWelcomeEmail,
   PENDING_CLAIM_TIMEOUT_MS,
   RETAILER_REMINDER_INTERVAL_MS,
+  type AdminSignupNotificationResult,
   type ClaimDeliveryInput,
   type ClaimDeliveryResult,
   type CompleteDeliveryInput,
@@ -21,10 +26,19 @@ type AdminClient = ReturnType<typeof createAdminClient>;
 
 const DELIVERIES_TABLE = "email_workflow_deliveries";
 const REMINDERS_TABLE = "retailer_onboarding_reminders";
+const ADMIN_COMMS_TABLE = "admin_communications";
+
+function fallbackRecipientKey(idempotencyKey: string): string {
+  if (idempotencyKey.length <= 100) return idempotencyKey;
+  const hash = createHash("sha256").update(idempotencyKey).digest("hex").slice(0, 32);
+  return `${idempotencyKey.slice(0, 67)}:${hash}`;
+}
 
 export function createSupabaseWorkflowRepository(
   admin: AdminClient = createAdminClient(),
 ): EmailWorkflowRepository {
+  const fallbackClaims = new Map<string, ClaimDeliveryInput>();
+
   return {
     async verifyWorkerAccount(userId: string) {
       const [
@@ -183,6 +197,31 @@ export function createSupabaseWorkflowRepository(
         return { claimed: true, attemptCount: 1 };
       }
 
+      // If migration 0021 has not yet widened email_workflow_deliveries CHECK
+      // constraints in this environment, gracefully fall back to admin_communications
+      // so admin signup notifications still deduplicate and appear in Communications History.
+      if (
+        insertError.code === "23514" &&
+        input.recipientRole === "admin"
+      ) {
+        const key = fallbackRecipientKey(input.idempotencyKey);
+        const { data: priorSent, error: priorErr } = await admin
+          .from(ADMIN_COMMS_TABLE)
+          .select("id")
+          .eq("recipient_type", "other")
+          .eq("recipient_id", key)
+          .eq("recipient_email", input.recipientEmail)
+          .eq("status", "sent")
+          .limit(1)
+          .maybeSingle();
+        if (priorErr) throw priorErr;
+        if (priorSent) {
+          return { claimed: false, reason: "already_sent" };
+        }
+        fallbackClaims.set(input.idempotencyKey, input);
+        return { claimed: true, attemptCount: 1 };
+      }
+
       if (insertError.code !== "23505") throw insertError;
 
       // Unique violation (23505): inspect existing record to determine if sent, in-progress, or retryable.
@@ -239,6 +278,27 @@ export function createSupabaseWorkflowRepository(
       idempotencyKey: string,
       input: CompleteDeliveryInput,
     ) {
+      const fallback = fallbackClaims.get(idempotencyKey);
+      if (fallback) {
+        fallbackClaims.delete(idempotencyKey);
+        const { error: fallbackErr } = await admin.from(ADMIN_COMMS_TABLE).insert({
+          admin_user_id: null,
+          channel: "email",
+          recipient_type: "other",
+          recipient_id: fallbackRecipientKey(idempotencyKey),
+          recipient_email: fallback.recipientEmail.slice(0, 320),
+          subject: fallback.subject.slice(0, 300),
+          status: input.status,
+          provider: input.provider ? input.provider.slice(0, 60) : null,
+          provider_message_id: input.providerMessageId
+            ? input.providerMessageId.slice(0, 200)
+            : null,
+          error: input.error ? input.error.slice(0, 500) : null,
+        });
+        if (fallbackErr) throw fallbackErr;
+        return;
+      }
+
       const nowIso = input.now.toISOString();
       const updatePayload: Record<string, unknown> = {
         status: input.status,
@@ -527,6 +587,44 @@ export async function sendRetailerWelcomeEmail(input: {
   siteUrl?: string | null;
 }): Promise<SendWorkflowEmailResult> {
   return executeRetailerWelcomeEmail(input, {
+    repo: createSupabaseWorkflowRepository(),
+    getEmailProvider,
+  });
+}
+
+/**
+ * Sends separate admin signup notification emails to configured operations
+ * recipients after a brand-new Worker account and profile are provisioned.
+ */
+export async function sendAdminWorkerSignupNotification(input: {
+  userId: string;
+  email?: string | null;
+  fullName?: string | null;
+  signedUpAt?: Date | string | null;
+  siteUrl?: string | null;
+  recipients?: string | readonly string[] | null;
+}): Promise<AdminSignupNotificationResult> {
+  return executeAdminWorkerSignupNotification(input, {
+    repo: createSupabaseWorkflowRepository(),
+    getEmailProvider,
+  });
+}
+
+/**
+ * Sends separate admin signup notification emails to configured operations
+ * recipients after a brand-new Retailer account, store, and profile are provisioned.
+ */
+export async function sendAdminRetailerSignupNotification(input: {
+  userId: string;
+  storeId?: string | null;
+  email?: string | null;
+  fullName?: string | null;
+  storeName?: string | null;
+  signedUpAt?: Date | string | null;
+  siteUrl?: string | null;
+  recipients?: string | readonly string[] | null;
+}): Promise<AdminSignupNotificationResult> {
+  return executeAdminRetailerSignupNotification(input, {
     repo: createSupabaseWorkflowRepository(),
     getEmailProvider,
   });

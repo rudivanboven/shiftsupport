@@ -4,16 +4,26 @@ import { readFile } from "node:fs/promises";
 
 import { createResendProvider } from "../lib/email/providers/resend.ts";
 import {
+  adminRetailerSignupNotificationIdempotencyKey,
+  adminWorkerSignupNotificationIdempotencyKey,
+  buildAdminRetailerSignupNotificationEmail,
+  buildAdminWorkerSignupNotificationEmail,
   buildRetailerReminderEmail,
   buildRetailerWelcomeEmail,
   buildWorkerWelcomeEmail,
   createInMemoryWorkflowRepository,
+  DEFAULT_ADMIN_SIGNUP_NOTIFICATION_EMAILS,
+  executeAdminRetailerSignupNotification,
+  executeAdminWorkerSignupNotification,
   executeRetailerReminderJob,
   executeRetailerWelcomeEmail,
   executeWorkerWelcomeEmail,
   normaliseSiteUrl,
+  PERMANENT_ADMIN_SIGNUP_NOTIFICATION_EMAIL,
+  resolveAdminSignupNotificationRecipients,
   resolveGreetingFirstName,
   RETAILER_REMINDER_INTERVAL_MS,
+  TEMPORARY_ADMIN_SIGNUP_NOTIFICATION_EMAIL,
 } from "../lib/email/workflows.ts";
 
 function createMockEmailEnvironment(options = { shouldFail: false }) {
@@ -724,6 +734,299 @@ test("13. Production email URL resolution never uses localhost and Super Admin C
   assert.match(commsPage, /Retailer Welcome Email/);
   assert.match(commsPage, /14-Day Retailer Reminder/);
   assert.match(commsPage, /Retailer Invoice Email/);
+  assert.match(commsPage, /Admin Notification — New Worker/);
+  assert.match(commsPage, /Admin Notification — New Retailer/);
   assert.match(siteHelper, /isLocalhostOrigin/);
   assert.match(siteHelper, /PRODUCTION_SITE_URL_FALLBACK/);
+});
+
+test("14. Admin signup notification recipient config supports env override, deduplication, and clear permanent/temporary defaults", () => {
+  const prevEnv = process.env.ADMIN_SIGNUP_NOTIFICATION_EMAILS;
+  try {
+    assert.equal(PERMANENT_ADMIN_SIGNUP_NOTIFICATION_EMAIL, "rudi.van.boven@gmail.com");
+    assert.equal(TEMPORARY_ADMIN_SIGNUP_NOTIFICATION_EMAIL, "webflowdevolper@gmail.com");
+    assert.deepEqual(DEFAULT_ADMIN_SIGNUP_NOTIFICATION_EMAILS, [
+      "rudi.van.boven@gmail.com",
+      "webflowdevolper@gmail.com",
+    ]);
+
+    // Default when env is unset
+    delete process.env.ADMIN_SIGNUP_NOTIFICATION_EMAILS;
+    assert.deepEqual(resolveAdminSignupNotificationRecipients(), [
+      "rudi.van.boven@gmail.com",
+      "webflowdevolper@gmail.com",
+    ]);
+
+    // Env var override with mixed case, whitespace, duplicates, and invalid entries
+    process.env.ADMIN_SIGNUP_NOTIFICATION_EMAILS =
+      " Rudi.Van.Boven@gmail.com , webflowdevolper@gmail.com ; RUDI.VAN.BOVEN@gmail.com, not-an-email ";
+    assert.deepEqual(resolveAdminSignupNotificationRecipients(), [
+      "rudi.van.boven@gmail.com",
+      "webflowdevolper@gmail.com",
+    ]);
+
+    // Explicit argument overrides env var (for controlled test recipient)
+    assert.deepEqual(
+      resolveAdminSignupNotificationRecipients(["webflowdevolper@gmail.com"]),
+      ["webflowdevolper@gmail.com"],
+    );
+  } finally {
+    if (prevEnv === undefined) delete process.env.ADMIN_SIGNUP_NOTIFICATION_EMAILS;
+    else process.env.ADMIN_SIGNUP_NOTIFICATION_EMAILS = prevEnv;
+  }
+});
+
+test("15. New Worker signup sends separate admin notification emails to both recipients, logs per-recipient status, and prevents duplicates", async () => {
+  const store = createInMemoryWorkflowRepository([
+    {
+      userId: "user-worker-notify-1",
+      workerId: "worker-notify-1",
+      role: "worker",
+      email: "jamie.worker@example.test",
+      fullName: "Jamie Rivera",
+    },
+  ]);
+  const mail = createMockEmailEnvironment();
+  const deps = { repo: store.repo, getEmailProvider: mail.getEmailProvider };
+  const signedUpAt = new Date("2026-12-20T20:15:00.000Z");
+
+  const result = await executeAdminWorkerSignupNotification(
+    {
+      userId: "user-worker-notify-1",
+      email: "jamie.worker@example.test",
+      fullName: "Jamie Rivera",
+      signedUpAt,
+      siteUrl: "https://shiftsupport.net",
+      recipients: DEFAULT_ADMIN_SIGNUP_NOTIFICATION_EMAILS,
+      now: signedUpAt,
+    },
+    deps,
+  );
+
+  assert.equal(result.ok, true);
+  assert.equal(result.sentCount, 2);
+  assert.equal(result.duplicateCount, 0);
+  assert.equal(result.failedCount, 0);
+  assert.equal(mail.sentMessages.length, 2);
+
+  assert.deepEqual(
+    mail.sentMessages.map((m) => m.to),
+    ["rudi.van.boven@gmail.com", "webflowdevolper@gmail.com"],
+  );
+
+  for (const msg of mail.sentMessages) {
+    assert.equal(msg.subject, "New Worker Registration – ShiftSupport");
+    assert.ok(msg.text.includes("Account Type: Worker"));
+    assert.ok(msg.text.includes("Name: Jamie Rivera"));
+    assert.ok(msg.text.includes("Email: jamie.worker@example.test"));
+    assert.ok(msg.text.includes("2026-12-20T20:15:00.000Z"));
+    assert.ok(msg.text.includes("https://shiftsupport.net/super-admin/workers/worker-notify-1"));
+    assert.ok(msg.html.includes("Jamie Rivera"));
+    assert.ok(msg.html.includes("jamie.worker@example.test"));
+    assert.ok(msg.html.includes("https://shiftsupport.net/super-admin/workers/worker-notify-1"));
+    assert.ok(!/password|token|otp|secret/i.test(msg.text));
+  }
+
+  // Distinct idempotency keys & separate delivery records per recipient
+  const deliveries = store.getDeliveries();
+  assert.equal(deliveries.length, 2);
+  assert.equal(
+    deliveries[0].idempotencyKey,
+    adminWorkerSignupNotificationIdempotencyKey("user-worker-notify-1", "rudi.van.boven@gmail.com"),
+  );
+  assert.equal(
+    deliveries[1].idempotencyKey,
+    adminWorkerSignupNotificationIdempotencyKey("user-worker-notify-1", "webflowdevolper@gmail.com"),
+  );
+  assert.ok(deliveries.every((d) => d.status === "sent" && d.recipientRole === "admin"));
+
+  // Re-running for the same signup must prevent duplicates for both recipients
+  const second = await executeAdminWorkerSignupNotification(
+    {
+      userId: "user-worker-notify-1",
+      email: "jamie.worker@example.test",
+      fullName: "Jamie Rivera",
+      signedUpAt,
+      siteUrl: "https://shiftsupport.net",
+      recipients: DEFAULT_ADMIN_SIGNUP_NOTIFICATION_EMAILS,
+      now: new Date(signedUpAt.getTime() + 5000),
+    },
+    deps,
+  );
+  assert.equal(second.ok, true);
+  assert.equal(second.sentCount, 0);
+  assert.equal(second.duplicateCount, 2);
+  assert.equal(mail.sentMessages.length, 2);
+});
+
+test("16. New Retailer signup sends separate admin notification emails to both recipients, enforces role isolation, and retries only failed recipients", async () => {
+  const store = createInMemoryWorkflowRepository([
+    {
+      userId: "user-retailer-notify-1",
+      storeId: "store-notify-1",
+      storeName: "Oakridge Market",
+      role: "retailer",
+      email: "owner@oakridge.test",
+      fullName: "Morgan Lee",
+      registeredAt: "2026-12-20T20:20:00.000Z",
+    },
+    {
+      userId: "user-worker-isolation",
+      workerId: "worker-iso-1",
+      role: "worker",
+      email: "worker@iso.test",
+      fullName: "Casey Worker",
+    },
+  ]);
+
+  // Simulate partial outage: fail only on the 2nd recipient first, then recover on retry
+  const sentMessages = [];
+  let failSecond = true;
+  const provider = {
+    id: "mock_resend",
+    async send(message) {
+      if (failSecond && message.to === "webflowdevolper@gmail.com") {
+        throw new Error("Resend 503 temporary error");
+      }
+      const id = `re_ret_${sentMessages.length + 1}`;
+      sentMessages.push({ ...message, providerMessageId: id });
+      return { providerMessageId: id };
+    },
+  };
+  const deps = {
+    repo: store.repo,
+    getEmailProvider: () => ({
+      configured: true,
+      provider,
+      from: "ShiftSupport <noreply@shiftsupport.net>",
+    }),
+  };
+
+  // Role isolation: Worker account cannot trigger Retailer admin notification
+  const wrongRole = await executeAdminRetailerSignupNotification(
+    {
+      userId: "user-worker-isolation",
+      email: "worker@iso.test",
+      recipients: DEFAULT_ADMIN_SIGNUP_NOTIFICATION_EMAILS,
+    },
+    deps,
+  );
+  assert.equal(wrongRole.ok, false);
+  assert.equal(wrongRole.reason, "not_retailer");
+  assert.equal(sentMessages.length, 0);
+
+  // First attempt: Rudi succeeds, Ayush fails — both logged separately
+  const first = await executeAdminRetailerSignupNotification(
+    {
+      userId: "user-retailer-notify-1",
+      storeId: "store-notify-1",
+      email: "owner@oakridge.test",
+      fullName: "Morgan Lee",
+      storeName: "Oakridge Market",
+      signedUpAt: "2026-12-20T20:20:00.000Z",
+      siteUrl: "https://shiftsupport.net",
+      recipients: DEFAULT_ADMIN_SIGNUP_NOTIFICATION_EMAILS,
+      now: new Date("2026-12-20T20:20:00.000Z"),
+    },
+    deps,
+  );
+
+  assert.equal(first.ok, false);
+  assert.equal(first.sentCount, 1);
+  assert.equal(first.failedCount, 1);
+  assert.equal(sentMessages.length, 1);
+  assert.equal(sentMessages[0].to, "rudi.van.boven@gmail.com");
+  assert.equal(sentMessages[0].subject, "New Retailer Registration – ShiftSupport");
+  assert.ok(sentMessages[0].text.includes("Account Type: Retailer"));
+  assert.ok(sentMessages[0].text.includes("Name: Morgan Lee"));
+  assert.ok(sentMessages[0].text.includes("Store: Oakridge Market"));
+  assert.ok(sentMessages[0].text.includes("Email: owner@oakridge.test"));
+  assert.ok(sentMessages[0].text.includes("https://shiftsupport.net/super-admin/retailers/store-notify-1"));
+
+  const failedDelivery = store
+    .getDeliveries()
+    .find((d) => d.recipientEmail === "webflowdevolper@gmail.com");
+  assert.equal(failedDelivery?.status, "failed");
+  assert.match(failedDelivery?.lastError ?? "", /Resend 503 temporary error/);
+
+  // Retry after recovery: Rudi is skipped as duplicate, ONLY Ayush is retried and sent
+  failSecond = false;
+  const retry = await executeAdminRetailerSignupNotification(
+    {
+      userId: "user-retailer-notify-1",
+      storeId: "store-notify-1",
+      email: "owner@oakridge.test",
+      fullName: "Morgan Lee",
+      storeName: "Oakridge Market",
+      signedUpAt: "2026-12-20T20:20:00.000Z",
+      siteUrl: "https://shiftsupport.net",
+      recipients: DEFAULT_ADMIN_SIGNUP_NOTIFICATION_EMAILS,
+      now: new Date("2026-12-20T20:21:00.000Z"),
+    },
+    deps,
+  );
+
+  assert.equal(retry.ok, true);
+  assert.equal(retry.duplicateCount, 1);
+  assert.equal(retry.sentCount, 1);
+  assert.equal(retry.failedCount, 0);
+  assert.equal(sentMessages.length, 2);
+  assert.equal(sentMessages[1].to, "webflowdevolper@gmail.com");
+  assert.equal(
+    retry.deliveries[1].idempotencyKey,
+    adminRetailerSignupNotificationIdempotencyKey("user-retailer-notify-1", "webflowdevolper@gmail.com"),
+  );
+});
+
+test("17. Source integration: signup actions trigger admin notifications only after provisioning (never on login) and migration 0021 guards schema", async () => {
+  const [authAction, migration0021] = await Promise.all([
+    readFile(new URL("../app/actions/auth.ts", import.meta.url), "utf8"),
+    readFile(
+      new URL("../supabase/migrations/0021_admin_signup_notifications.sql", import.meta.url),
+      "utf8",
+    ),
+  ]);
+
+  // Triggered only after provisionWorker / provisionRetailer and welcome emails
+  assert.match(
+    authAction,
+    /await provisionWorker\([\s\S]*?await sendWorkerWelcomeEmail\([\s\S]*?await sendAdminWorkerSignupNotification\(/,
+  );
+  assert.match(
+    authAction,
+    /await provisionRetailer\([\s\S]*?await sendRetailerWelcomeEmail\([\s\S]*?await sendAdminRetailerSignupNotification\(/,
+  );
+
+  // Never triggered inside signIn()
+  const signInBody = authAction.slice(authAction.indexOf("async function signIn("));
+  assert.doesNotMatch(signInBody, /sendAdminWorkerSignupNotification|sendAdminRetailerSignupNotification/);
+
+  // Templates never leak localhost in production
+  const prevNodeEnv = process.env.NODE_ENV;
+  try {
+    process.env.NODE_ENV = "production";
+    const wEmail = buildAdminWorkerSignupNotificationEmail({
+      fullName: "Test Worker",
+      email: "w@example.test",
+      workerId: "w-1",
+      siteUrl: "http://localhost:3000",
+    });
+    const rEmail = buildAdminRetailerSignupNotificationEmail({
+      fullName: "Test Retailer",
+      storeName: "Test Store",
+      email: "r@example.test",
+      storeId: "s-1",
+      siteUrl: "http://localhost:3000",
+    });
+    assert.ok(wEmail.html.includes("https://shiftsupport.net/super-admin/workers/w-1"));
+    assert.ok(rEmail.html.includes("https://shiftsupport.net/super-admin/retailers/s-1"));
+  } finally {
+    process.env.NODE_ENV = prevNodeEnv;
+  }
+
+  // Migration 0021 extends email_workflow_deliveries cleanly
+  assert.match(migration0021, /admin_worker_signup_notification/);
+  assert.match(migration0021, /admin_retailer_signup_notification/);
+  assert.match(migration0021, /email_workflow_deliveries_admin_worker_signup_sent_idx/);
+  assert.match(migration0021, /email_workflow_deliveries_admin_retailer_signup_sent_idx/);
 });
