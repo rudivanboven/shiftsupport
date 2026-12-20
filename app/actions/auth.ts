@@ -6,7 +6,12 @@ import { revalidatePath } from "next/cache";
 import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { reconcileUserAccountServer } from "@/lib/auth/reconcile-server";
-import { sendRetailerWelcomeEmail, sendWorkerWelcomeEmail } from "@/lib/email/server";
+import {
+  sendAdminRetailerSignupNotification,
+  sendAdminWorkerSignupNotification,
+  sendRetailerWelcomeEmail,
+  sendWorkerWelcomeEmail,
+} from "@/lib/email/server";
 import { getSiteUrl } from "@/lib/site";
 import {
   type FieldErrors,
@@ -273,6 +278,27 @@ export async function signUpWorker(
     console.error("[signUpWorker] welcome email failed", err);
   }
 
+  try {
+    const adminResult = await sendAdminWorkerSignupNotification({
+      userId: data.user.id,
+      email,
+      fullName,
+      signedUpAt: data.user.created_at ?? new Date().toISOString(),
+      siteUrl,
+    });
+    if (adminResult.failedCount > 0) {
+      console.error(
+        "[signUpWorker] admin signup notification failed",
+        adminResult.deliveries
+          .filter((d) => d.status === "failed")
+          .map((d) => `${d.recipientEmail}: ${d.error ?? d.reason ?? "unknown error"}`)
+          .join("; "),
+      );
+    }
+  } catch (err) {
+    console.error("[signUpWorker] admin signup notification failed", err);
+  }
+
   if (!data.session) redirect("/worker/login?confirm=1");
 
   revalidatePath("/", "layout");
@@ -368,6 +394,29 @@ export async function signUpRetailer(
     }
   } catch (err) {
     console.error("[signUpRetailer] welcome email failed", err);
+  }
+
+  try {
+    const adminResult = await sendAdminRetailerSignupNotification({
+      userId: data.user.id,
+      storeId,
+      email,
+      fullName,
+      storeName,
+      signedUpAt: data.user.created_at ?? new Date().toISOString(),
+      siteUrl,
+    });
+    if (adminResult.failedCount > 0) {
+      console.error(
+        "[signUpRetailer] admin signup notification failed",
+        adminResult.deliveries
+          .filter((d) => d.status === "failed")
+          .map((d) => `${d.recipientEmail}: ${d.error ?? d.reason ?? "unknown error"}`)
+          .join("; "),
+      );
+    }
+  } catch (err) {
+    console.error("[signUpRetailer] admin signup notification failed", err);
   }
 
   if (!data.session) redirect("/retailer/login?confirm=1");

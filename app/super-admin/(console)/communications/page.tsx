@@ -42,8 +42,14 @@ interface AdminCommunicationDbRow {
 interface WorkflowDeliveryDbRow {
   id: string;
   idempotency_key: string;
-  email_type: "worker_welcome" | "retailer_welcome" | "retailer_shift_reminder" | string;
-  recipient_role: "worker" | "retailer" | string;
+  email_type:
+    | "worker_welcome"
+    | "retailer_welcome"
+    | "retailer_shift_reminder"
+    | "admin_worker_signup_notification"
+    | "admin_retailer_signup_notification"
+    | string;
+  recipient_role: "worker" | "retailer" | "admin" | string;
   user_id: string | null;
   worker_id: string | null;
   store_id: string | null;
@@ -112,6 +118,10 @@ function formatWorkflowTypeLabel(
       return reminderSequence
         ? `14-Day Retailer Reminder (#${reminderSequence})`
         : "14-Day Retailer Reminder";
+    case "admin_worker_signup_notification":
+      return "Admin Notification — New Worker";
+    case "admin_retailer_signup_notification":
+      return "Admin Notification — New Retailer";
     default:
       return "Automated Email";
   }
@@ -173,26 +183,43 @@ export default async function CommunicationsPage({
 
   const manualRows: UnifiedCommunicationRow[] = (
     (adminCommsRes.data ?? []) as AdminCommunicationDbRow[]
-  ).map((row) => ({
-    id: row.id,
-    created_at: row.created_at,
-    recipient_type: row.recipient_type,
-    recipient_id: row.recipient_id,
-    recipient_email: row.recipient_email,
-    subject: row.subject,
-    status: row.status,
-    provider: row.provider,
-    error: row.error,
-    admin_user_id: row.admin_user_id,
-    workflow_label:
-      row.subject && row.subject.includes("ShiftSupport Invoice")
-        ? "Retailer Invoice Email"
-        : "Manual Outreach",
-    source:
-      row.subject && row.subject.includes("ShiftSupport Invoice")
-        ? "invoice"
-        : "manual",
-  }));
+  ).map((row) => {
+    const isAdminWorkerAlert =
+      row.recipient_type === "other" &&
+      Boolean(row.subject?.startsWith("New Worker Registration"));
+    const isAdminRetailerAlert =
+      row.recipient_type === "other" &&
+      Boolean(row.subject?.startsWith("New Retailer Registration"));
+    const isInvoice = Boolean(row.subject?.includes("ShiftSupport Invoice"));
+
+    return {
+      id: row.id,
+      created_at: row.created_at,
+      recipient_type:
+        isAdminWorkerAlert || isAdminRetailerAlert ? "admin" : row.recipient_type,
+      recipient_id:
+        isAdminWorkerAlert || isAdminRetailerAlert ? null : row.recipient_id,
+      recipient_email: row.recipient_email,
+      subject: row.subject,
+      status: row.status,
+      provider: row.provider,
+      error: row.error,
+      admin_user_id: row.admin_user_id,
+      workflow_label: isAdminWorkerAlert
+        ? "Admin Notification — New Worker"
+        : isAdminRetailerAlert
+          ? "Admin Notification — New Retailer"
+          : isInvoice
+            ? "Retailer Invoice Email"
+            : "Manual Outreach",
+      source:
+        isAdminWorkerAlert || isAdminRetailerAlert
+          ? "workflow"
+          : isInvoice
+            ? "invoice"
+            : "manual",
+    };
+  });
 
   const workflowRows: UnifiedCommunicationRow[] = (
     (workflowDeliveriesRes.data ?? []) as WorkflowDeliveryDbRow[]
@@ -201,10 +228,12 @@ export default async function CommunicationsPage({
       row.recipient_role === "worker"
         ? (row.worker_id ??
           (row.user_id ? (workerIdByAuthUser.get(row.user_id) ?? null) : null))
-        : (row.store_id ??
-          (row.user_id ? (storeIdByAuthUser.get(row.user_id) ?? null) : null) ??
-          storeIdByEmail.get(row.recipient_email.toLowerCase()) ??
-          null);
+        : row.recipient_role === "retailer"
+          ? (row.store_id ??
+            (row.user_id ? (storeIdByAuthUser.get(row.user_id) ?? null) : null) ??
+            storeIdByEmail.get(row.recipient_email.toLowerCase()) ??
+            null)
+          : null;
 
     return {
       id: `workflow-${row.id}`,
@@ -432,7 +461,9 @@ export default async function CommunicationsPage({
                           </span>
                         </td>
                         <td>
-                          {row.recipient_id ? (
+                          {row.recipient_id &&
+                          (row.recipient_type === "worker" ||
+                            row.recipient_type === "retailer") ? (
                             <Link
                               className={styles.primaryCell}
                               href={

@@ -15,10 +15,73 @@ export interface EmailTemplateSet {
     fullName?: string | null;
     siteUrl?: string | null;
   }): RenderedEmail;
+  buildAdminWorkerSignupNotificationEmail(options: {
+    fullName?: string | null;
+    email: string;
+    workerId?: string | null;
+    signedUpAt?: Date | string | null;
+    siteUrl?: string | null;
+  }): RenderedEmail;
+  buildAdminRetailerSignupNotificationEmail(options: {
+    fullName?: string | null;
+    storeName?: string | null;
+    email: string;
+    storeId?: string | null;
+    signedUpAt?: Date | string | null;
+    siteUrl?: string | null;
+  }): RenderedEmail;
 }
 
 const DEFAULT_SITE_URL = "http://localhost:3000";
 const PRODUCTION_SITE_URL_FALLBACK = "https://shiftsupport.net";
+const ADMIN_NOTIFICATION_TIME_ZONE = "America/Los_Angeles";
+
+/** Permanent client recipient for new Worker & Retailer registration alerts. */
+export const PERMANENT_ADMIN_SIGNUP_NOTIFICATION_EMAIL =
+  "rudi.van.boven@gmail.com";
+
+/**
+ * Temporary testing recipient (Ayush) used to verify real delivery.
+ * Remove only after live delivery verification is explicitly approved while
+ * keeping PERMANENT_ADMIN_SIGNUP_NOTIFICATION_EMAIL active.
+ */
+export const TEMPORARY_ADMIN_SIGNUP_NOTIFICATION_EMAIL =
+  "webflowdevolper@gmail.com";
+
+export const DEFAULT_ADMIN_SIGNUP_NOTIFICATION_EMAILS: readonly string[] = [
+  PERMANENT_ADMIN_SIGNUP_NOTIFICATION_EMAIL,
+  TEMPORARY_ADMIN_SIGNUP_NOTIFICATION_EMAIL,
+];
+
+function formatSignupTimestamp(value?: Date | string | null): string {
+  const date =
+    value instanceof Date
+      ? value
+      : typeof value === "string" && value.trim()
+        ? new Date(value)
+        : new Date();
+  const safeDate = Number.isNaN(date.getTime()) ? new Date() : date;
+  try {
+    const formatted = new Intl.DateTimeFormat("en-US", {
+      timeZone: ADMIN_NOTIFICATION_TIME_ZONE,
+      year: "numeric",
+      month: "short",
+      day: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+      timeZoneName: "short",
+    }).format(safeDate);
+    return `${formatted} (${safeDate.toISOString()})`;
+  } catch {
+    return safeDate.toISOString();
+  }
+}
+
+function cleanDisplayValue(value?: string | null, fallback = "Not provided"): string {
+  if (typeof value !== "string") return fallback;
+  const trimmed = value.replace(/[\r\n]+/g, " ").trim();
+  return trimmed.length > 0 ? trimmed : fallback;
+}
 
 function isLocalhostUrl(value: string): boolean {
   const clean = value.trim().toLowerCase();
@@ -330,12 +393,129 @@ const defaultTemplates: EmailTemplateSet = {
     });
     return { subject, text, html };
   },
+  buildAdminWorkerSignupNotificationEmail(options) {
+    const siteUrl = defaultNormaliseSiteUrl(options.siteUrl);
+    const dashboardUrl = options.workerId
+      ? `${siteUrl}/super-admin/workers/${encodeURIComponent(options.workerId)}`
+      : `${siteUrl}/super-admin/workers`;
+    const subject = "New Worker Registration – ShiftSupport";
+    const name = cleanDisplayValue(options.fullName);
+    const email = cleanDisplayValue(options.email, "Unknown");
+    const signedUpLabel = formatSignupTimestamp(options.signedUpAt);
+
+    const text = [
+      "New Worker Registration – ShiftSupport",
+      "",
+      "A new Worker has registered on ShiftSupport.",
+      "",
+      `Account Type: Worker`,
+      `Name: ${name}`,
+      `Email: ${email}`,
+      `Signed Up: ${signedUpLabel}`,
+      `Super Admin Dashboard: ${dashboardUrl}`,
+      "",
+      "— ShiftSupport Operations",
+    ].join("\n");
+
+    const html = renderBrandedLayout({
+      title: subject,
+      preheader: `New Worker registered: ${name} (${email}).`,
+      siteUrl,
+      headingHtml: "New Worker Registration",
+      bodyHtml: `
+              <p style="margin:0 0 18px; font-family:Arial, Helvetica, sans-serif; font-size:15px; line-height:1.6; color:#3d4b42;">
+                A new <strong>Worker</strong> account has been created on ShiftSupport.
+              </p>
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 8px; background-color:#f8f6f1; border:1px solid #e3ddd1; border-radius:12px;">
+                <tr>
+                  <td style="padding:16px 18px; font-family:Arial, Helvetica, sans-serif; font-size:14px; line-height:1.7; color:#163024;">
+                    <strong>Account Type:</strong> Worker<br>
+                    <strong>Name:</strong> ${escapeHtml(name)}<br>
+                    <strong>Email:</strong> ${escapeHtml(email)}<br>
+                    <strong>Signup Date &amp; Time:</strong> ${escapeHtml(signedUpLabel)}
+                  </td>
+                </tr>
+              </table>`,
+      cta: { label: "View Worker in Super Admin", href: dashboardUrl },
+      signatureHtml: `
+                <p style="margin:0; font-family:Arial, Helvetica, sans-serif; font-size:14px; line-height:1.5; color:#6e786f;">
+                  Automated registration alert from ShiftSupport Operations.
+                </p>`,
+      footerNote:
+        "You're receiving this admin notification because your address is configured for ShiftSupport signup alerts.",
+    });
+
+    return { subject, text, html };
+  },
+  buildAdminRetailerSignupNotificationEmail(options) {
+    const siteUrl = defaultNormaliseSiteUrl(options.siteUrl);
+    const dashboardUrl = options.storeId
+      ? `${siteUrl}/super-admin/retailers/${encodeURIComponent(options.storeId)}`
+      : `${siteUrl}/super-admin/retailers`;
+    const subject = "New Retailer Registration – ShiftSupport";
+    const name = cleanDisplayValue(options.fullName);
+    const storeName = cleanDisplayValue(options.storeName, "");
+    const email = cleanDisplayValue(options.email, "Unknown");
+    const signedUpLabel = formatSignupTimestamp(options.signedUpAt);
+
+    const textLines = [
+      "New Retailer Registration – ShiftSupport",
+      "",
+      "A new Retailer has registered on ShiftSupport.",
+      "",
+      `Account Type: Retailer`,
+      `Name: ${name}`,
+      ...(storeName ? [`Store: ${storeName}`] : []),
+      `Email: ${email}`,
+      `Signed Up: ${signedUpLabel}`,
+      `Super Admin Dashboard: ${dashboardUrl}`,
+      "",
+      "— ShiftSupport Operations",
+    ];
+    const text = textLines.join("\n");
+
+    const storeRowHtml = storeName
+      ? `<strong>Store:</strong> ${escapeHtml(storeName)}<br>\n                    `
+      : "";
+
+    const html = renderBrandedLayout({
+      title: subject,
+      preheader: `New Retailer registered: ${name}${storeName ? ` (${storeName})` : ""} — ${email}.`,
+      siteUrl,
+      headingHtml: "New Retailer Registration",
+      bodyHtml: `
+              <p style="margin:0 0 18px; font-family:Arial, Helvetica, sans-serif; font-size:15px; line-height:1.6; color:#3d4b42;">
+                A new <strong>Retailer</strong> account has been created on ShiftSupport.
+              </p>
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 8px; background-color:#f8f6f1; border:1px solid #e3ddd1; border-radius:12px;">
+                <tr>
+                  <td style="padding:16px 18px; font-family:Arial, Helvetica, sans-serif; font-size:14px; line-height:1.7; color:#163024;">
+                    <strong>Account Type:</strong> Retailer<br>
+                    <strong>Name:</strong> ${escapeHtml(name)}<br>
+                    ${storeRowHtml}<strong>Email:</strong> ${escapeHtml(email)}<br>
+                    <strong>Signup Date &amp; Time:</strong> ${escapeHtml(signedUpLabel)}
+                  </td>
+                </tr>
+              </table>`,
+      cta: { label: "View Retailer in Super Admin", href: dashboardUrl },
+      signatureHtml: `
+                <p style="margin:0; font-family:Arial, Helvetica, sans-serif; font-size:14px; line-height:1.5; color:#6e786f;">
+                  Automated registration alert from ShiftSupport Operations.
+                </p>`,
+      footerNote:
+        "You're receiving this admin notification because your address is configured for ShiftSupport signup alerts.",
+    });
+
+    return { subject, text, html };
+  },
 };
 export const {
   normaliseSiteUrl,
   buildWorkerWelcomeEmail,
   buildRetailerWelcomeEmail,
   buildRetailerReminderEmail,
+  buildAdminWorkerSignupNotificationEmail,
+  buildAdminRetailerSignupNotificationEmail,
 } = defaultTemplates;
 
 export const RETAILER_REMINDER_INTERVAL_DAYS = 14;
@@ -348,14 +528,18 @@ export const PENDING_CLAIM_TIMEOUT_MS = 5 * 60 * 1000;
 export type EmailWorkflowType =
   | "worker_welcome"
   | "retailer_welcome"
-  | "retailer_shift_reminder";
+  | "retailer_shift_reminder"
+  | "admin_worker_signup_notification"
+  | "admin_retailer_signup_notification";
+
+export type RecipientRole = "worker" | "retailer" | "admin";
 
 export type DeliveryStatus = "pending" | "sent" | "failed" | "skipped";
 
 export interface DeliveryRecord {
   idempotencyKey: string;
   emailType: EmailWorkflowType;
-  recipientRole: "worker" | "retailer";
+  recipientRole: RecipientRole;
   userId: string | null;
   workerId: string | null;
   storeId: string | null;
@@ -413,7 +597,7 @@ export interface RetailerReminderCandidate {
 export interface ClaimDeliveryInput {
   idempotencyKey: string;
   emailType: EmailWorkflowType;
-  recipientRole: "worker" | "retailer";
+  recipientRole: RecipientRole;
   userId: string | null;
   workerId: string | null;
   storeId: string | null;
@@ -493,7 +677,57 @@ export function retailerReminderIdempotencyKey(
   return `retailer_shift_reminder:${storeId}:step:${step}`;
 }
 
+export function adminWorkerSignupNotificationIdempotencyKey(
+  userId: string,
+  recipientEmail: string,
+): string {
+  return `admin_worker_signup_notification:${userId}:${recipientEmail.trim().toLowerCase()}`;
+}
+
+export function adminRetailerSignupNotificationIdempotencyKey(
+  userId: string,
+  recipientEmail: string,
+): string {
+  return `admin_retailer_signup_notification:${userId}:${recipientEmail.trim().toLowerCase()}`;
+}
+
 const SIMPLE_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+/**
+ * Resolves the deduplicated list of admin notification recipients.
+ *
+ * Priority:
+ *  1. Explicit `configured` override (used in tests or controlled runs).
+ *  2. `process.env.ADMIN_SIGNUP_NOTIFICATION_EMAILS` (comma/semicolon/newline-separated).
+ *  3. `DEFAULT_ADMIN_SIGNUP_NOTIFICATION_EMAILS` (permanent Rudi + temporary Ayush).
+ */
+export function resolveAdminSignupNotificationRecipients(
+  configured?: string | readonly string[] | null,
+): string[] {
+  let rawEntries: string[];
+  if (Array.isArray(configured)) {
+    rawEntries = configured.map((v) => String(v));
+  } else if (typeof configured === "string" && configured.trim().length > 0) {
+    rawEntries = configured.split(/[,;\r\n]+/);
+  } else {
+    const envValue = process.env.ADMIN_SIGNUP_NOTIFICATION_EMAILS?.trim();
+    if (envValue) {
+      rawEntries = envValue.split(/[,;\r\n]+/);
+    } else {
+      rawEntries = [...DEFAULT_ADMIN_SIGNUP_NOTIFICATION_EMAILS];
+    }
+  }
+
+  const seen = new Set<string>();
+  const resolved: string[] = [];
+  for (const entry of rawEntries) {
+    const email = entry.trim().toLowerCase();
+    if (!email || !SIMPLE_EMAIL_RE.test(email) || seen.has(email)) continue;
+    seen.add(email);
+    resolved.push(email);
+  }
+  return resolved;
+}
 
 export interface SendWorkflowEmailResult {
   ok: boolean;
@@ -502,6 +736,26 @@ export interface SendWorkflowEmailResult {
   providerMessageId?: string | null;
   reason?: string;
   error?: string;
+}
+
+export interface AdminNotificationRecipientResult {
+  recipientEmail: string;
+  status: "sent" | "duplicate" | "skipped" | "failed";
+  idempotencyKey?: string;
+  providerMessageId?: string | null;
+  reason?: string;
+  error?: string;
+}
+
+export interface AdminSignupNotificationResult {
+  ok: boolean;
+  recipients: string[];
+  sentCount: number;
+  duplicateCount: number;
+  failedCount: number;
+  skippedCount: number;
+  reason?: string;
+  deliveries: AdminNotificationRecipientResult[];
 }
 
 /**
@@ -993,6 +1247,506 @@ export async function executeRetailerReminderJob(
   }
 
   return summary;
+}
+
+/**
+ * 4. Admin Notification — New Worker Registration
+ *
+ * Sends a separate notification email to each configured admin recipient ONLY
+ * after the Worker account & profile/workers row are verified. Logs and deduplicates
+ * each recipient independently via `admin_worker_signup_notification:<userId>:<recipient>`.
+ */
+export async function executeAdminWorkerSignupNotification(
+  input: {
+    userId: string;
+    email?: string | null;
+    fullName?: string | null;
+    signedUpAt?: Date | string | null;
+    siteUrl?: string | null;
+    recipients?: string | readonly string[] | null;
+    now?: Date;
+  },
+  deps: WorkflowDependencies,
+): Promise<AdminSignupNotificationResult> {
+  const now = input.now ?? new Date();
+  const userId = input.userId?.trim();
+  const recipients = resolveAdminSignupNotificationRecipients(input.recipients);
+
+  if (!userId) {
+    return {
+      ok: false,
+      recipients,
+      sentCount: 0,
+      duplicateCount: 0,
+      failedCount: 0,
+      skippedCount: recipients.length,
+      reason: "missing_user_id",
+      deliveries: [],
+    };
+  }
+
+  if (recipients.length === 0) {
+    return {
+      ok: false,
+      recipients: [],
+      sentCount: 0,
+      duplicateCount: 0,
+      failedCount: 0,
+      skippedCount: 0,
+      reason: "no_recipients_configured",
+      deliveries: [],
+    };
+  }
+
+  try {
+    const account = await deps.repo.verifyWorkerAccount(userId);
+    if (account.isRetailer || !account.isValidWorker) {
+      return {
+        ok: false,
+        recipients,
+        sentCount: 0,
+        duplicateCount: 0,
+        failedCount: 0,
+        skippedCount: recipients.length,
+        reason: "not_worker",
+        deliveries: recipients.map((recipientEmail) => ({
+          recipientEmail,
+          status: "skipped",
+          reason: "not_worker",
+        })),
+      };
+    }
+
+    const registeredEmail = (input.email ?? account.email ?? "").trim().toLowerCase();
+    if (!registeredEmail || !SIMPLE_EMAIL_RE.test(registeredEmail)) {
+      return {
+        ok: false,
+        recipients,
+        sentCount: 0,
+        duplicateCount: 0,
+        failedCount: 0,
+        skippedCount: recipients.length,
+        reason: "invalid_email",
+        deliveries: recipients.map((recipientEmail) => ({
+          recipientEmail,
+          status: "skipped",
+          reason: "invalid_email",
+        })),
+      };
+    }
+
+    const rendered = buildAdminWorkerSignupNotificationEmail({
+      fullName: input.fullName ?? account.fullName,
+      email: registeredEmail,
+      workerId: account.workerId,
+      signedUpAt: input.signedUpAt ?? now,
+      siteUrl: normaliseSiteUrl(input.siteUrl),
+    });
+
+    const deliveries: AdminNotificationRecipientResult[] = [];
+    let sentCount = 0;
+    let duplicateCount = 0;
+    let failedCount = 0;
+    let skippedCount = 0;
+
+    for (const recipientEmail of recipients) {
+      const idempotencyKey = adminWorkerSignupNotificationIdempotencyKey(
+        userId,
+        recipientEmail,
+      );
+
+      try {
+        const claim = await deps.repo.claimDelivery({
+          idempotencyKey,
+          emailType: "admin_worker_signup_notification",
+          recipientRole: "admin",
+          userId,
+          workerId: account.workerId,
+          storeId: null,
+          recipientEmail,
+          subject: rendered.subject,
+          reminderSequence: null,
+          now,
+        });
+
+        if (!claim.claimed) {
+          duplicateCount += 1;
+          deliveries.push({
+            recipientEmail,
+            status: "duplicate",
+            idempotencyKey,
+            reason: claim.reason,
+          });
+          continue;
+        }
+
+        const availability = deps.getEmailProvider();
+        if (!availability.configured) {
+          await deps.repo.completeDelivery(idempotencyKey, {
+            status: "failed",
+            provider: null,
+            providerMessageId: null,
+            error: availability.reason,
+            now,
+          });
+          failedCount += 1;
+          deliveries.push({
+            recipientEmail,
+            status: "failed",
+            idempotencyKey,
+            error: availability.reason,
+          });
+          continue;
+        }
+
+        try {
+          const result = await availability.provider.send({
+            from: availability.from,
+            to: recipientEmail,
+            subject: rendered.subject,
+            text: rendered.text,
+            html: rendered.html,
+            headers: { "Idempotency-Key": idempotencyKey },
+          });
+
+          await deps.repo.completeDelivery(idempotencyKey, {
+            status: "sent",
+            provider: availability.provider.id,
+            providerMessageId: result.providerMessageId,
+            error: null,
+            now,
+          });
+
+          sentCount += 1;
+          deliveries.push({
+            recipientEmail,
+            status: "sent",
+            idempotencyKey,
+            providerMessageId: result.providerMessageId,
+          });
+        } catch (sendErr) {
+          const errorMessage =
+            sendErr instanceof Error ? sendErr.message : String(sendErr);
+          console.error(
+            `[email] Admin worker signup notification failed for ${recipientEmail}:`,
+            errorMessage,
+          );
+          await deps.repo.completeDelivery(idempotencyKey, {
+            status: "failed",
+            provider: availability.provider.id,
+            providerMessageId: null,
+            error: errorMessage,
+            now,
+          });
+          failedCount += 1;
+          deliveries.push({
+            recipientEmail,
+            status: "failed",
+            idempotencyKey,
+            error: errorMessage,
+          });
+        }
+      } catch (recipientErr) {
+        const errorMessage =
+          recipientErr instanceof Error
+            ? recipientErr.message
+            : String(recipientErr);
+        console.error(
+          `[email] Admin worker signup notification unexpected error for ${recipientEmail}:`,
+          errorMessage,
+        );
+        failedCount += 1;
+        deliveries.push({
+          recipientEmail,
+          status: "failed",
+          idempotencyKey,
+          error: errorMessage,
+        });
+      }
+    }
+
+    return {
+      ok: failedCount === 0 && skippedCount === 0,
+      recipients,
+      sentCount,
+      duplicateCount,
+      failedCount,
+      skippedCount,
+      deliveries,
+    };
+  } catch (err) {
+    const errorMessage = err instanceof Error ? err.message : String(err);
+    console.error(
+      "[email] Unexpected error in executeAdminWorkerSignupNotification:",
+      errorMessage,
+    );
+    return {
+      ok: false,
+      recipients,
+      sentCount: 0,
+      duplicateCount: 0,
+      failedCount: recipients.length,
+      skippedCount: 0,
+      reason: errorMessage,
+      deliveries: recipients.map((recipientEmail) => ({
+        recipientEmail,
+        status: "failed",
+        error: errorMessage,
+      })),
+    };
+  }
+}
+
+/**
+ * 5. Admin Notification — New Retailer Registration
+ *
+ * Sends a separate notification email to each configured admin recipient ONLY
+ * after the Retailer account, `stores`, and `store_users` rows are verified.
+ * Logs and deduplicates each recipient independently via
+ * `admin_retailer_signup_notification:<userId>:<recipient>`.
+ */
+export async function executeAdminRetailerSignupNotification(
+  input: {
+    userId: string;
+    storeId?: string | null;
+    email?: string | null;
+    fullName?: string | null;
+    storeName?: string | null;
+    signedUpAt?: Date | string | null;
+    siteUrl?: string | null;
+    recipients?: string | readonly string[] | null;
+    now?: Date;
+  },
+  deps: WorkflowDependencies,
+): Promise<AdminSignupNotificationResult> {
+  const now = input.now ?? new Date();
+  const userId = input.userId?.trim();
+  const recipients = resolveAdminSignupNotificationRecipients(input.recipients);
+
+  if (!userId) {
+    return {
+      ok: false,
+      recipients,
+      sentCount: 0,
+      duplicateCount: 0,
+      failedCount: 0,
+      skippedCount: recipients.length,
+      reason: "missing_user_id",
+      deliveries: [],
+    };
+  }
+
+  if (recipients.length === 0) {
+    return {
+      ok: false,
+      recipients: [],
+      sentCount: 0,
+      duplicateCount: 0,
+      failedCount: 0,
+      skippedCount: 0,
+      reason: "no_recipients_configured",
+      deliveries: [],
+    };
+  }
+
+  try {
+    const account = await deps.repo.verifyRetailerAccount(userId, input.storeId);
+    if (account.isWorker || !account.isValidRetailer || !account.storeId) {
+      return {
+        ok: false,
+        recipients,
+        sentCount: 0,
+        duplicateCount: 0,
+        failedCount: 0,
+        skippedCount: recipients.length,
+        reason: "not_retailer",
+        deliveries: recipients.map((recipientEmail) => ({
+          recipientEmail,
+          status: "skipped",
+          reason: "not_retailer",
+        })),
+      };
+    }
+
+    const registeredEmail = (input.email ?? account.email ?? "").trim().toLowerCase();
+    if (!registeredEmail || !SIMPLE_EMAIL_RE.test(registeredEmail)) {
+      return {
+        ok: false,
+        recipients,
+        sentCount: 0,
+        duplicateCount: 0,
+        failedCount: 0,
+        skippedCount: recipients.length,
+        reason: "invalid_email",
+        deliveries: recipients.map((recipientEmail) => ({
+          recipientEmail,
+          status: "skipped",
+          reason: "invalid_email",
+        })),
+      };
+    }
+
+    const rendered = buildAdminRetailerSignupNotificationEmail({
+      fullName: input.fullName ?? account.fullName,
+      storeName: input.storeName ?? account.storeName,
+      email: registeredEmail,
+      storeId: account.storeId,
+      signedUpAt: input.signedUpAt ?? account.registeredAt ?? now,
+      siteUrl: normaliseSiteUrl(input.siteUrl),
+    });
+
+    const deliveries: AdminNotificationRecipientResult[] = [];
+    let sentCount = 0;
+    let duplicateCount = 0;
+    let failedCount = 0;
+    let skippedCount = 0;
+
+    for (const recipientEmail of recipients) {
+      const idempotencyKey = adminRetailerSignupNotificationIdempotencyKey(
+        userId,
+        recipientEmail,
+      );
+
+      try {
+        const claim = await deps.repo.claimDelivery({
+          idempotencyKey,
+          emailType: "admin_retailer_signup_notification",
+          recipientRole: "admin",
+          userId,
+          workerId: null,
+          storeId: account.storeId,
+          recipientEmail,
+          subject: rendered.subject,
+          reminderSequence: null,
+          now,
+        });
+
+        if (!claim.claimed) {
+          duplicateCount += 1;
+          deliveries.push({
+            recipientEmail,
+            status: "duplicate",
+            idempotencyKey,
+            reason: claim.reason,
+          });
+          continue;
+        }
+
+        const availability = deps.getEmailProvider();
+        if (!availability.configured) {
+          await deps.repo.completeDelivery(idempotencyKey, {
+            status: "failed",
+            provider: null,
+            providerMessageId: null,
+            error: availability.reason,
+            now,
+          });
+          failedCount += 1;
+          deliveries.push({
+            recipientEmail,
+            status: "failed",
+            idempotencyKey,
+            error: availability.reason,
+          });
+          continue;
+        }
+
+        try {
+          const result = await availability.provider.send({
+            from: availability.from,
+            to: recipientEmail,
+            subject: rendered.subject,
+            text: rendered.text,
+            html: rendered.html,
+            headers: { "Idempotency-Key": idempotencyKey },
+          });
+
+          await deps.repo.completeDelivery(idempotencyKey, {
+            status: "sent",
+            provider: availability.provider.id,
+            providerMessageId: result.providerMessageId,
+            error: null,
+            now,
+          });
+
+          sentCount += 1;
+          deliveries.push({
+            recipientEmail,
+            status: "sent",
+            idempotencyKey,
+            providerMessageId: result.providerMessageId,
+          });
+        } catch (sendErr) {
+          const errorMessage =
+            sendErr instanceof Error ? sendErr.message : String(sendErr);
+          console.error(
+            `[email] Admin retailer signup notification failed for ${recipientEmail}:`,
+            errorMessage,
+          );
+          await deps.repo.completeDelivery(idempotencyKey, {
+            status: "failed",
+            provider: availability.provider.id,
+            providerMessageId: null,
+            error: errorMessage,
+            now,
+          });
+          failedCount += 1;
+          deliveries.push({
+            recipientEmail,
+            status: "failed",
+            idempotencyKey,
+            error: errorMessage,
+          });
+        }
+      } catch (recipientErr) {
+        const errorMessage =
+          recipientErr instanceof Error
+            ? recipientErr.message
+            : String(recipientErr);
+        console.error(
+          `[email] Admin retailer signup notification unexpected error for ${recipientEmail}:`,
+          errorMessage,
+        );
+        failedCount += 1;
+        deliveries.push({
+          recipientEmail,
+          status: "failed",
+          idempotencyKey,
+          error: errorMessage,
+        });
+      }
+    }
+
+    return {
+      ok: failedCount === 0 && skippedCount === 0,
+      recipients,
+      sentCount,
+      duplicateCount,
+      failedCount,
+      skippedCount,
+      deliveries,
+    };
+  } catch (err) {
+    const errorMessage = err instanceof Error ? err.message : String(err);
+    console.error(
+      "[email] Unexpected error in executeAdminRetailerSignupNotification:",
+      errorMessage,
+    );
+    return {
+      ok: false,
+      recipients,
+      sentCount: 0,
+      duplicateCount: 0,
+      failedCount: recipients.length,
+      skippedCount: 0,
+      reason: errorMessage,
+      deliveries: recipients.map((recipientEmail) => ({
+        recipientEmail,
+        status: "failed",
+        error: errorMessage,
+      })),
+    };
+  }
 }
 
 /* ------------------------------------------------------------------ *
