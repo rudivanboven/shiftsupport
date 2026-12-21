@@ -1,6 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
 
-import { getSuperAdmin } from "@/lib/admin/auth";
+import { getSuperAdmin, hasSuperAdminPermission } from "@/lib/admin/auth";
 import { createSupabaseInvoiceRepository } from "@/lib/invoices/server";
 
 export const runtime = "nodejs";
@@ -20,7 +20,7 @@ export async function GET(
   context: { params: Promise<{ id: string }> },
 ) {
   const admin = await getSuperAdmin();
-  if (!admin) {
+  if (!admin || !hasSuperAdminPermission(admin, "invoices")) {
     return new NextResponse("Not found", { status: 404 });
   }
 

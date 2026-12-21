@@ -1,7 +1,7 @@
 import "server-only";
 
 import { randomUUID } from "node:crypto";
-import { adminDb, assertSuperAdmin } from "@/lib/admin/auth";
+import { adminDb, assertSuperAdminPermission } from "@/lib/admin/auth";
 import { loadSnapshot, retailerContact, workerContact } from "@/lib/admin/snapshot";
 import { getEmailProvider } from "@/lib/email";
 import { getSiteUrl } from "@/lib/site";
@@ -207,7 +207,7 @@ function mergeInvoices(
 export function createSupabaseInvoiceRepository(
   customDb?: AdminClient,
 ): InvoiceRepository {
-  const resolveDb = async () => customDb ?? (await adminDb());
+  const resolveDb = async () => customDb ?? (await adminDb("invoices"));
 
   return {
     async getInvoiceByShiftId(shiftId: string) {
@@ -680,7 +680,7 @@ export async function loadAllInvoicesSafe(): Promise<{
   byShiftId: Map<string, RetailerInvoiceRecord>;
   tableMissing: boolean;
 }> {
-  await assertSuperAdmin();
+  await assertSuperAdminPermission("invoices");
   const repo = createSupabaseInvoiceRepository();
   const invoices = await repo.listInvoices();
   const byShiftId = new Map(invoices.map((inv) => [inv.shiftId, inv]));
@@ -690,8 +690,8 @@ export async function loadAllInvoicesSafe(): Promise<{
 export async function loadInvoiceEmailLogs(
   invoiceId: string,
 ): Promise<InvoiceEmailLogEntry[]> {
-  await assertSuperAdmin();
-  const db = await adminDb();
+  await assertSuperAdminPermission("invoices");
+  const db = await adminDb("invoices");
 
   const [sqlRes, ledger] = await Promise.all([
     db
@@ -738,7 +738,7 @@ export async function loadInvoiceEmailLogs(
 export async function generateRetailerInvoiceForShift(
   shiftId: string,
 ): Promise<GenerateInvoiceOutcome> {
-  const admin = await assertSuperAdmin();
+  const admin = await assertSuperAdminPermission("invoices");
   const repo = createSupabaseInvoiceRepository();
   const result = await executeGenerateRetailerInvoice(
     {
@@ -774,7 +774,7 @@ export async function generateRetailerInvoiceForShift(
 export async function sendRetailerInvoiceEmailById(
   invoiceId: string,
 ): Promise<SendInvoiceEmailOutcome> {
-  const admin = await assertSuperAdmin();
+  const admin = await assertSuperAdminPermission("invoices");
   const siteUrl = await getSiteUrl();
   const repo = createSupabaseInvoiceRepository();
 

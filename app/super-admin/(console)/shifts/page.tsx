@@ -23,7 +23,7 @@ import {
 import { PAGE_SIZE } from "@/lib/admin/config";
 import { parseRange, wallClockInRange, wallClockNow } from "@/lib/admin/dates";
 import { PAYMENT_STATUS, SHIFT_STATUS, STAGE_LABELS, STAGE_TONES } from "@/lib/admin/labels";
-import { requireSuperAdmin } from "@/lib/admin/auth";
+import { hasSuperAdminPermission, requireSuperAdmin } from "@/lib/admin/auth";
 import { isOpenShift, loadSnapshot, payrollStage, retailerContact, workerContact } from "@/lib/admin/snapshot";
 import { loadSeriesIndex } from "@/lib/admin/series";
 import { loadAllInvoicesSafe } from "@/lib/invoices/server";
@@ -70,7 +70,10 @@ export default async function ShiftOperationsPage({
 }) {
   // Authorise before touching any data: the layout renders in parallel with
   // the page, so the page cannot rely on the layout's guard having run.
-  await requireSuperAdmin();
+  const admin = await requireSuperAdmin();
+  const canAccessInvoices = hasSuperAdminPermission(admin, "invoices");
+  const canAccessPayroll = hasSuperAdminPermission(admin, "payroll");
+  const canAccessFinance = hasSuperAdminPermission(admin, "finance");
 
   const params = await searchParams;
   // Shift dates are store wall-clock times, so the date filter is off by
@@ -79,7 +82,13 @@ export default async function ShiftOperationsPage({
   const [snapshot, seriesIndex, { byShiftId: invoiceByShiftId }] = await Promise.all([
     loadSnapshot(),
     loadSeriesIndex(),
-    loadAllInvoicesSafe(),
+    canAccessInvoices
+      ? loadAllInvoicesSafe()
+      : Promise.resolve({
+          invoices: [],
+          byShiftId: new Map(),
+          tableMissing: false,
+        }),
   ]);
 
   const q = searchText(params.q);
@@ -114,9 +123,11 @@ export default async function ShiftOperationsPage({
         break;
     }
 
-    if (params.payment === "paid" && shift.payment_status !== "paid") return false;
-    if (params.payment === "unpaid" && ["paid", "legacy"].includes(shift.payment_status)) return false;
-    if (params.payment === "legacy" && shift.payment_status !== "legacy") return false;
+    if (canAccessFinance) {
+      if (params.payment === "paid" && shift.payment_status !== "paid") return false;
+      if (params.payment === "unpaid" && ["paid", "legacy"].includes(shift.payment_status)) return false;
+      if (params.payment === "legacy" && shift.payment_status !== "legacy") return false;
+    }
     if (params.hired === "yes" && !shift.accepted_by) return false;
     if (params.hired === "no" && shift.accepted_by) return false;
 
@@ -132,7 +143,7 @@ export default async function ShiftOperationsPage({
       case "applicants":
         return (snapshot.applicationsByShift.get(shift.id) ?? []).length;
       case "amount":
-        return shift.amount_paid_cents ?? 0;
+        return canAccessFinance ? (shift.amount_paid_cents ?? 0) : shift.start_time;
       default:
         return shift.start_time;
     }
@@ -159,7 +170,7 @@ export default async function ShiftOperationsPage({
   const sortOptions = [
     { key: "date", label: "Date & time" },
     { key: "store", label: "Retailer / store" },
-    { key: "amount", label: "Retailer paid" },
+    ...(canAccessFinance ? [{ key: "amount", label: "Retailer paid" }] : []),
     { key: "applicants", label: "Applications" },
   ];
 
@@ -168,13 +179,19 @@ export default async function ShiftOperationsPage({
       <PageHeader
         eyebrow="Operations"
         title="Shift operations"
-        description="Every shift with its schedule, payment, applicants, hire and payroll readiness."
+        description={
+          canAccessFinance || canAccessPayroll
+            ? "Every shift with its schedule, payment, applicants, hire and payroll readiness."
+            : "Every shift with its schedule, store details, applicants and hire status."
+        }
       />
 
       <Metrics tone="shifts">
         <Metric label="Shifts matching" value={filtered.length} hint={`of ${snapshot.shifts.length} total`} />
         <Metric label="Scheduled hours" value={hoursText(scheduledHours)} />
-        <Metric label="Retailer paid" value={money(paidCents)} hint="Stripe-confirmed" />
+        {canAccessFinance ? (
+          <Metric label="Retailer paid" value={money(paidCents)} hint="Stripe-confirmed" />
+        ) : null}
         <Metric label="Hired" value={filtered.filter((s) => s.accepted_by && s.status !== "cancelled").length} />
         <Metric label="Completed" value={filtered.filter((s) => s.status === "completed").length} />
       </Metrics>
@@ -196,17 +213,19 @@ export default async function ShiftOperationsPage({
             { value: "cancelled", label: "Cancelled" },
           ]}
         />
-        <SelectFilter
-          name="payment"
-          label="Payment"
-          value={params.payment}
-          options={[
-            { value: "", label: "Any" },
-            { value: "paid", label: "Paid" },
-            { value: "unpaid", label: "Not paid" },
-            { value: "legacy", label: "Pre-Stripe" },
-          ]}
-        />
+        {canAccessFinance ? (
+          <SelectFilter
+            name="payment"
+            label="Payment"
+            value={params.payment}
+            options={[
+              { value: "", label: "Any" },
+              { value: "paid", label: "Paid" },
+              { value: "unpaid", label: "Not paid" },
+              { value: "legacy", label: "Pre-Stripe" },
+            ]}
+          />
+        ) : null}
         <SelectFilter
           name="hired"
           label="Hiring"
@@ -352,17 +371,23 @@ export default async function ShiftOperationsPage({
                         {isRenewed ? (
                           <Badge tone="open">RENEWED {shift.renewal_count}X</Badge>
                         ) : null}
-                        <Badge tone={paymentInfo.tone}>{paymentInfo.label.toUpperCase()}</Badge>
-                        <Badge tone={STAGE_TONES[stage]}>{STAGE_LABELS[stage].toUpperCase()}</Badge>
-                        {existingInvoice ? (
-                          <span
-                            className={`${styles.invoiceStatusPill} ${invoiceStatusTone(existingInvoice.invoiceStatus)}`}
-                          >
-                            <span className={styles.invoiceStatusDot} />
-                            INVOICE {existingInvoice.invoiceStatus.toUpperCase()}
-                          </span>
-                        ) : invoiceEligible ? (
-                          <Badge tone="open">READY TO INVOICE</Badge>
+                        {canAccessFinance ? (
+                          <Badge tone={paymentInfo.tone}>{paymentInfo.label.toUpperCase()}</Badge>
+                        ) : null}
+                        {canAccessPayroll ? (
+                          <Badge tone={STAGE_TONES[stage]}>{STAGE_LABELS[stage].toUpperCase()}</Badge>
+                        ) : null}
+                        {canAccessInvoices ? (
+                          existingInvoice ? (
+                            <span
+                              className={`${styles.invoiceStatusPill} ${invoiceStatusTone(existingInvoice.invoiceStatus)}`}
+                            >
+                              <span className={styles.invoiceStatusDot} />
+                              INVOICE {existingInvoice.invoiceStatus.toUpperCase()}
+                            </span>
+                          ) : invoiceEligible ? (
+                            <Badge tone="open">READY TO INVOICE</Badge>
+                          ) : null
                         ) : null}
                       </div>
                     </div>
@@ -449,7 +474,7 @@ export default async function ShiftOperationsPage({
                         </div>
                       </div>
 
-                      {/* Column 2: Hours & Rate, Shift/Payment Status, Payroll/ADP Status & Invoice Status */}
+                      {/* Column 2: Hours & Rate, Shift Status, and (if permitted) Payment / Payroll / Invoice Status */}
                       <div className={styles.shiftCardColumn}>
                         <div className={styles.shiftSectionGrid}>
                           <div className={styles.shiftInfoItem}>
@@ -457,83 +482,101 @@ export default async function ShiftOperationsPage({
                             <span className={styles.shiftInfoValue}>
                               {hoursText(shift.duration)} @ ${hourlyRate}/hr
                             </span>
-                            <span className={styles.shiftInfoMeta}>
-                              {entry?.approved_hours
-                                ? `Approved: ${hoursText(entry.approved_hours)} (${money(Math.round(entry.approved_hours * hourlyRate * 100))})`
-                                : entry?.reported_hours
-                                  ? `Reported: ${hoursText(entry.reported_hours)} (pending approval)`
-                                  : `Est. value: ${money(scheduledAmountCents)}`}
-                            </span>
+                            {canAccessPayroll || canAccessFinance ? (
+                              <span className={styles.shiftInfoMeta}>
+                                {canAccessPayroll && entry?.approved_hours
+                                  ? `Approved: ${hoursText(entry.approved_hours)} (${money(Math.round(entry.approved_hours * hourlyRate * 100))})`
+                                  : canAccessPayroll && entry?.reported_hours
+                                    ? `Reported: ${hoursText(entry.reported_hours)} (pending approval)`
+                                    : canAccessFinance
+                                      ? `Est. value: ${money(scheduledAmountCents)}`
+                                      : null}
+                              </span>
+                            ) : null}
                           </div>
 
                           <div className={styles.shiftInfoItem}>
-                            <span className={styles.shiftInfoLabel}>Payment & Shift Status</span>
+                            <span className={styles.shiftInfoLabel}>
+                              {canAccessFinance ? "Payment & Shift Status" : "Shift Status"}
+                            </span>
                             <div className={styles.shiftInfoBadgeRow}>
                               <Badge tone={statusInfo.tone}>{statusInfo.label}</Badge>
-                              <Badge tone={paymentInfo.tone}>{paymentInfo.label}</Badge>
+                              {canAccessFinance ? (
+                                <Badge tone={paymentInfo.tone}>{paymentInfo.label}</Badge>
+                              ) : null}
                             </div>
-                            <span className={styles.shiftInfoMeta}>
-                              {shift.amount_paid_cents
-                                ? `Retailer paid: ${money(shift.amount_paid_cents)}`
-                                : existingInvoice
-                                  ? `Invoiced total: ${money(existingInvoice.totalCents)}`
-                                  : "Direct post-shift invoice billing"}
-                            </span>
+                            {canAccessFinance || canAccessInvoices ? (
+                              <span className={styles.shiftInfoMeta}>
+                                {canAccessFinance && shift.amount_paid_cents
+                                  ? `Retailer paid: ${money(shift.amount_paid_cents)}`
+                                  : canAccessInvoices && existingInvoice
+                                    ? `Invoiced total: ${money(existingInvoice.totalCents)}`
+                                    : canAccessInvoices
+                                      ? "Direct post-shift invoice billing"
+                                      : null}
+                              </span>
+                            ) : null}
                           </div>
                         </div>
 
-                        <div className={styles.shiftStatusRow}>
-                          <div className={styles.shiftInfoItem}>
-                            <span className={styles.shiftInfoLabel}>Payroll / ADP Status</span>
-                            <div className={styles.shiftInfoBadgeRow}>
-                              <Badge tone={STAGE_TONES[stage]}>{STAGE_LABELS[stage]}</Badge>
-                            </div>
-                            <span className={styles.shiftInfoMeta}>
-                              {entry?.approved_hours
-                                ? `${hoursText(entry.approved_hours)} approved for payroll`
-                                : shift.status === "completed"
-                                  ? "Record & approve hours to unlock payroll"
-                                  : "Unlocks after shift completion"}
-                            </span>
-                          </div>
+                        {canAccessPayroll || canAccessInvoices ? (
+                          <div className={styles.shiftStatusRow}>
+                            {canAccessPayroll ? (
+                              <div className={styles.shiftInfoItem}>
+                                <span className={styles.shiftInfoLabel}>Payroll / ADP Status</span>
+                                <div className={styles.shiftInfoBadgeRow}>
+                                  <Badge tone={STAGE_TONES[stage]}>{STAGE_LABELS[stage]}</Badge>
+                                </div>
+                                <span className={styles.shiftInfoMeta}>
+                                  {entry?.approved_hours
+                                    ? `${hoursText(entry.approved_hours)} approved for payroll`
+                                    : shift.status === "completed"
+                                      ? "Record & approve hours to unlock payroll"
+                                      : "Unlocks after shift completion"}
+                                </span>
+                              </div>
+                            ) : null}
 
-                          <div className={styles.shiftInfoItem}>
-                            <span className={styles.shiftInfoLabel}>Invoice Status</span>
-                            {existingInvoice ? (
-                              <>
-                                <Link
-                                  className={styles.shiftInfoValue}
-                                  href={`/super-admin/invoices/${existingInvoice.id}`}
-                                >
-                                  #{existingInvoice.invoiceNumber} · {money(existingInvoice.totalCents)}
-                                </Link>
-                                <span className={styles.shiftInfoMeta}>
-                                  {existingInvoice.invoiceStatus.toUpperCase()} ·{" "}
-                                  {existingInvoice.emailStatus === "sent"
-                                    ? `Email sent (${existingInvoice.emailSendCount}x)`
-                                    : "Email pending"}
-                                </span>
-                              </>
-                            ) : invoiceEligible ? (
-                              <>
-                                <span className={styles.shiftInfoValue}>Ready to generate</span>
-                                <span className={styles.shiftInfoMeta}>
-                                  Approved hours ready for retailer invoicing
-                                </span>
-                              </>
-                            ) : shift.status === "completed" ? (
-                              <>
-                                <span className={styles.shiftInfoValue}>Awaiting hours approval</span>
-                                <span className={styles.shiftInfoMeta}>Approve worked hours first</span>
-                              </>
-                            ) : (
-                              <>
-                                <span className={styles.shiftInfoValue}>—</span>
-                                <span className={styles.shiftInfoMeta}>Available once shift is completed</span>
-                              </>
-                            )}
+                            {canAccessInvoices ? (
+                              <div className={styles.shiftInfoItem}>
+                                <span className={styles.shiftInfoLabel}>Invoice Status</span>
+                                {existingInvoice ? (
+                                  <>
+                                    <Link
+                                      className={styles.shiftInfoValue}
+                                      href={`/super-admin/invoices/${existingInvoice.id}`}
+                                    >
+                                      #{existingInvoice.invoiceNumber} · {money(existingInvoice.totalCents)}
+                                    </Link>
+                                    <span className={styles.shiftInfoMeta}>
+                                      {existingInvoice.invoiceStatus.toUpperCase()} ·{" "}
+                                      {existingInvoice.emailStatus === "sent"
+                                        ? `Email sent (${existingInvoice.emailSendCount}x)`
+                                        : "Email pending"}
+                                    </span>
+                                  </>
+                                ) : invoiceEligible ? (
+                                  <>
+                                    <span className={styles.shiftInfoValue}>Ready to generate</span>
+                                    <span className={styles.shiftInfoMeta}>
+                                      Approved hours ready for retailer invoicing
+                                    </span>
+                                  </>
+                                ) : shift.status === "completed" ? (
+                                  <>
+                                    <span className={styles.shiftInfoValue}>Awaiting hours approval</span>
+                                    <span className={styles.shiftInfoMeta}>Approve worked hours first</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <span className={styles.shiftInfoValue}>—</span>
+                                    <span className={styles.shiftInfoMeta}>Available once shift is completed</span>
+                                  </>
+                                )}
+                              </div>
+                            ) : null}
                           </div>
-                        </div>
+                        ) : null}
                       </div>
                     </div>
 
@@ -615,7 +658,7 @@ export default async function ShiftOperationsPage({
                           storeOrRateLockedReason={storeOrRateLockedReason}
                         />
 
-                        {shift.status === "completed" || existingInvoice ? (
+                        {canAccessInvoices && (shift.status === "completed" || existingInvoice) ? (
                           <div className={styles.shiftFooterInvoiceWrap}>
                             <GenerateOrManageInvoiceActions
                               shiftId={shift.id}

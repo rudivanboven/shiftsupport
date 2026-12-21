@@ -19,7 +19,7 @@ import {
 } from "@/components/super-admin/ui";
 import { parseRange } from "@/lib/admin/dates";
 import { ACTIVITY_WINDOW_DAYS, rangeMetrics, summarise } from "@/lib/admin/metrics";
-import { requireSuperAdmin } from "@/lib/admin/auth";
+import { hasSuperAdminPermission, requireSuperAdmin } from "@/lib/admin/auth";
 import { loadSnapshot } from "@/lib/admin/snapshot";
 import { REPORTING_TIME_ZONE } from "@/lib/admin/config";
 import styles from "@/components/super-admin/Admin.module.css";
@@ -33,7 +33,9 @@ export default async function OperationsDashboard({
 }) {
   // Authorise before touching any data: the layout renders in parallel with
   // the page, so the page cannot rely on the layout's guard having run.
-  await requireSuperAdmin();
+  const admin = await requireSuperAdmin();
+  const canAccessFinance = hasSuperAdminPermission(admin, "finance");
+  const canAccessPayroll = hasSuperAdminPermission(admin, "payroll");
 
   const params = await searchParams;
   const range = parseRange(params);
@@ -41,7 +43,7 @@ export default async function OperationsDashboard({
   const s = summarise(snapshot);
   const r = rangeMetrics(snapshot, range);
 
-  const missingOps = snapshot.warnings.includes("shift_time_entries");
+  const missingOps = canAccessPayroll && snapshot.warnings.includes("shift_time_entries");
 
   return (
     <>
@@ -147,28 +149,34 @@ export default async function OperationsDashboard({
         </Metrics>
       </Section>
 
-      <Section
-        title="Financial"
-        subtitle="Stripe-confirmed retailer payments only — unpaid and draft shifts are never counted."
-        tone="finance"
-        icon={<IconCash width={17} height={17} />}
-        link={{ href: "/super-admin/finance", label: "Finance centre" }}
-      >
-        <Metrics>
-          <Metric label="Retailer payments today" value={money(s.finance.today.amountCents)} hint={`${s.finance.today.count} paid shift${s.finance.today.count === 1 ? "" : "s"}`} />
-          <Metric label="Payments · 7 days" value={money(s.finance.last7.amountCents)} hint={`${s.finance.last7.count} paid`} />
-          <Metric label="Payments · 30 days" value={money(s.finance.last30.amountCents)} hint={`${s.finance.last30.count} paid`} />
-          <Metric label="Total paid volume" value={money(s.finance.allTime.amountCents)} hint="All Stripe-confirmed payments" />
-          <Metric label="Worker gross represented" value={money(s.finance.allTime.workerGrossCents)} hint="$20/hour of scheduled hours" />
-          <Metric label="Platform portion" value={money(s.finance.allTime.platformCents)} hint="$8/hour — employment admin, insurance, compliance, payroll ops" />
-          <Metric label="Paid shifts" value={s.finance.allTime.count} />
-          <Metric label="Awaiting payment" value={money(s.finance.pendingCents)} hint={`${s.finance.pendingCount} checkout${s.finance.pendingCount === 1 ? "" : "s"} not completed — not revenue`} />
-        </Metrics>
-      </Section>
+      {canAccessFinance ? (
+        <Section
+          title="Financial"
+          subtitle="Stripe-confirmed retailer payments only — unpaid and draft shifts are never counted."
+          tone="finance"
+          icon={<IconCash width={17} height={17} />}
+          link={{ href: "/super-admin/finance", label: "Finance centre" }}
+        >
+          <Metrics>
+            <Metric label="Retailer payments today" value={money(s.finance.today.amountCents)} hint={`${s.finance.today.count} paid shift${s.finance.today.count === 1 ? "" : "s"}`} />
+            <Metric label="Payments · 7 days" value={money(s.finance.last7.amountCents)} hint={`${s.finance.last7.count} paid`} />
+            <Metric label="Payments · 30 days" value={money(s.finance.last30.amountCents)} hint={`${s.finance.last30.count} paid`} />
+            <Metric label="Total paid volume" value={money(s.finance.allTime.amountCents)} hint="All Stripe-confirmed payments" />
+            <Metric label="Worker gross represented" value={money(s.finance.allTime.workerGrossCents)} hint="$20/hour of scheduled hours" />
+            <Metric label="Platform portion" value={money(s.finance.allTime.platformCents)} hint="$8/hour — employment admin, insurance, compliance, payroll ops" />
+            <Metric label="Paid shifts" value={s.finance.allTime.count} />
+            <Metric label="Awaiting payment" value={money(s.finance.pendingCents)} hint={`${s.finance.pendingCount} checkout${s.finance.pendingCount === 1 ? "" : "s"} not completed — not revenue`} />
+          </Metrics>
+        </Section>
+      ) : null}
 
       <Panel
         title={`Trends — ${range.label}`}
-        description="Counted from the database. Retailer payment volume is Stripe-confirmed money only."
+        description={
+          canAccessFinance
+            ? "Counted from the database. Retailer payment volume is Stripe-confirmed money only."
+            : "Counted from the production database."
+        }
       >
         <RangeFilter path="/super-admin" params={params} range={range} />
 
@@ -179,7 +187,9 @@ export default async function OperationsDashboard({
           <Metric label="Applications" value={r.applications} />
           <Metric label="Hires" value={r.hires} />
           <Metric label="Completed shifts" value={r.completed} />
-          <Metric label="Retailer payments" value={money(r.payments.amountCents)} hint={`${r.payments.count} paid shifts`} />
+          {canAccessFinance ? (
+            <Metric label="Retailer payments" value={money(r.payments.amountCents)} hint={`${r.payments.count} paid shifts`} />
+          ) : null}
         </Metrics>
 
         <div className={`${styles.charts} ${styles.chartsSpaced}`}>
@@ -188,7 +198,9 @@ export default async function OperationsDashboard({
           <BarTrend title="Shifts posted" buckets={r.charts.shifts} />
           <BarTrend title="Applications" buckets={r.charts.applications} />
           <BarTrend title="Hires" buckets={r.charts.hires} />
-          <BarTrend title="Retailer payment volume" buckets={r.charts.revenue} format={(v) => money(Math.round(v * 100))} />
+          {canAccessFinance ? (
+            <BarTrend title="Retailer payment volume" buckets={r.charts.revenue} format={(v) => money(Math.round(v * 100))} />
+          ) : null}
         </div>
       </Panel>
     </>

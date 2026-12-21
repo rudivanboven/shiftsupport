@@ -12,7 +12,7 @@ import { DefinitionList, Metric, Metrics, Notice, hours as hoursText, money } fr
 import { contactLinks } from "@/lib/admin/contact";
 import { wallClockNow } from "@/lib/admin/dates";
 import { APPLICATION_STATUS, PAYMENT_STATUS, SHIFT_STATUS, STAGE_HELP, STAGE_LABELS, STAGE_TONES } from "@/lib/admin/labels";
-import { requireSuperAdmin } from "@/lib/admin/auth";
+import { hasSuperAdminPermission, requireSuperAdmin } from "@/lib/admin/auth";
 import { loadSnapshot, payrollStage, retailerContact, workerContact } from "@/lib/admin/snapshot";
 import { loadSeriesIndex } from "@/lib/admin/series";
 import { validateShiftForInvoice } from "@/lib/invoices/core";
@@ -49,14 +49,18 @@ const forInput = (wallClock: string) => wallClock.replace(" ", "T").slice(0, 16)
 export default async function ShiftDetailPage({ params }: { params: Promise<{ id: string }> }) {
   // Authorise before touching any data: the layout renders in parallel with
   // the page, so the page cannot rely on the layout's guard having run.
-  await requireSuperAdmin();
+  const admin = await requireSuperAdmin();
+  const canAccessInvoices = hasSuperAdminPermission(admin, "invoices");
+  const canAccessPayroll = hasSuperAdminPermission(admin, "payroll");
+  const canAccessFinance = hasSuperAdminPermission(admin, "finance");
 
   const { id } = await params;
-  const invoiceRepo = createSupabaseInvoiceRepository();
   const [snapshot, seriesIndex, existingInvoice] = await Promise.all([
     loadSnapshot(),
     loadSeriesIndex(),
-    invoiceRepo.getInvoiceByShiftId(id),
+    canAccessInvoices
+      ? createSupabaseInvoiceRepository().getInvoiceByShiftId(id)
+      : Promise.resolve(null),
   ]);
   const shift = snapshot.shiftById.get(id);
   if (!shift) notFound();
@@ -188,26 +192,36 @@ export default async function ShiftDetailPage({ params }: { params: Promise<{ id
         actions={
           <div className={styles.headerRow}>
             <Badge tone={status.tone}>{status.label}</Badge>
-            <Badge tone={paymentLabel.tone}>{paymentLabel.label}</Badge>
-            <Badge tone={STAGE_TONES[stage]}>{STAGE_LABELS[stage]}</Badge>
+            {canAccessFinance ? (
+              <Badge tone={paymentLabel.tone}>{paymentLabel.label}</Badge>
+            ) : null}
+            {canAccessPayroll ? (
+              <Badge tone={STAGE_TONES[stage]}>{STAGE_LABELS[stage]}</Badge>
+            ) : null}
           </div>
         }
       />
 
       <Metrics tone="shifts">
         <Metric label="Scheduled hours" value={hoursText(scheduled)} hint={`$${RETAILER_HOURLY_RATE}/hour retailer rate`} />
-        <Metric label="Retailer total" value={shift.amount_paid_cents ? money(shift.amount_paid_cents) : money(Math.round(scheduled * RETAILER_HOURLY_RATE * 100))} hint={shift.amount_paid_cents ? "Stripe-confirmed" : "Scheduled estimate — not paid"} />
-        <Metric label="Approved hours" value={hoursText(payrollHours)} hint={payrollHours ? "Used for payroll" : "Not approved yet"} />
-        <Metric
-          label="Worker gross"
-          value={money(Math.round((payrollHours ?? scheduled) * WORKER_HOURLY_RATE * 100))}
-          hint={payrollHours ? "From approved hours" : "Scheduled estimate"}
-        />
-        <Metric
-          label="Platform portion"
-          value={money(Math.round((payrollHours ?? scheduled) * PLATFORM_HOURLY_PORTION * 100))}
-          hint={`$${PLATFORM_HOURLY_PORTION}/hour — employment admin, insurance, compliance, payroll ops`}
-        />
+        {canAccessFinance ? (
+          <Metric label="Retailer total" value={shift.amount_paid_cents ? money(shift.amount_paid_cents) : money(Math.round(scheduled * RETAILER_HOURLY_RATE * 100))} hint={shift.amount_paid_cents ? "Stripe-confirmed" : "Scheduled estimate — not paid"} />
+        ) : null}
+        {canAccessPayroll ? (
+          <>
+            <Metric label="Approved hours" value={hoursText(payrollHours)} hint={payrollHours ? "Used for payroll" : "Not approved yet"} />
+            <Metric
+              label="Worker gross"
+              value={money(Math.round((payrollHours ?? scheduled) * WORKER_HOURLY_RATE * 100))}
+              hint={payrollHours ? "From approved hours" : "Scheduled estimate"}
+            />
+            <Metric
+              label="Platform portion"
+              value={money(Math.round((payrollHours ?? scheduled) * PLATFORM_HOURLY_PORTION * 100))}
+              hint={`$${PLATFORM_HOURLY_PORTION}/hour — employment admin, insurance, compliance, payroll ops`}
+            />
+          </>
+        ) : null}
         <Metric label="Applicants" value={applications.length} />
       </Metrics>
 
@@ -289,23 +303,27 @@ export default async function ShiftDetailPage({ params }: { params: Promise<{ id
               {shift.created_at ? formatDateTime(shift.created_at) : "Date unknown"}
             </Step>
 
-            {shift.payment_status === "legacy" ? (
-              <Step state="warn" title="Pre-Stripe shift">
-                Created before Stripe payments; no payment record exists for it.
-              </Step>
-            ) : (
-              <Step state={payment ? "done" : "pending"} title="Checkout started">
-                {payment ? `${formatDateTime(payment.created_at)} · ${money(payment.amount_cents)} · ${payment.status}` : "No checkout session recorded"}
-              </Step>
-            )}
+            {canAccessFinance ? (
+              shift.payment_status === "legacy" ? (
+                <Step state="warn" title="Pre-Stripe shift">
+                  Created before Stripe payments; no payment record exists for it.
+                </Step>
+              ) : (
+                <Step state={payment ? "done" : "pending"} title="Checkout started">
+                  {payment ? `${formatDateTime(payment.created_at)} · ${money(payment.amount_cents)} · ${payment.status}` : "No checkout session recorded"}
+                </Step>
+              )
+            ) : null}
 
-            <Step state={shift.payment_status === "paid" ? "done" : shift.payment_status === "legacy" ? "warn" : "pending"} title="Paid & published">
-              {shift.paid_at
-                ? `Paid ${formatDateTime(shift.paid_at)}${shift.published_at ? ` · published ${formatDateTime(shift.published_at)}` : ""}`
-                : shift.payment_status === "legacy"
-                  ? "Published before Stripe"
-                  : "Not paid — not visible to workers"}
-            </Step>
+            {canAccessFinance ? (
+              <Step state={shift.payment_status === "paid" ? "done" : shift.payment_status === "legacy" ? "warn" : "pending"} title="Paid & published">
+                {shift.paid_at
+                  ? `Paid ${formatDateTime(shift.paid_at)}${shift.published_at ? ` · published ${formatDateTime(shift.published_at)}` : ""}`
+                  : shift.payment_status === "legacy"
+                    ? "Published before Stripe"
+                    : "Not paid — not visible to workers"}
+              </Step>
+            ) : null}
 
             <Step state={applications.length ? "done" : "pending"} title="Applications received">
               {applications.length
@@ -327,37 +345,41 @@ export default async function ShiftDetailPage({ params }: { params: Promise<{ id
                   : "Not finished"}
             </Step>
 
-            <Step state={entry ? "done" : worker && hasFinished ? "warn" : "pending"} title="Actual hours recorded">
-              {entry
-                ? `${hoursText(entry.reported_hours)} recorded by ${entry.hours_source === "retailer" ? "the store" : "operations"}${entry.submitted_at ? ` · ${formatDateTime(entry.submitted_at)}` : ""}`
-                : "Scheduled hours are not payroll hours — record what was actually worked"}
-            </Step>
+            {canAccessPayroll ? (
+              <>
+                <Step state={entry ? "done" : worker && hasFinished ? "warn" : "pending"} title="Actual hours recorded">
+                  {entry
+                    ? `${hoursText(entry.reported_hours)} recorded by ${entry.hours_source === "retailer" ? "the store" : "operations"}${entry.submitted_at ? ` · ${formatDateTime(entry.submitted_at)}` : ""}`
+                    : "Scheduled hours are not payroll hours — record what was actually worked"}
+                </Step>
 
-            <Step
-              state={entry?.approval_status === "approved" ? "done" : entry?.approval_status === "rejected" ? "warn" : "pending"}
-              title="Hours approved"
-            >
-              {entry?.approval_status === "approved"
-                ? `${hoursText(entry.approved_hours)} approved ${entry.approved_at ? formatDateTime(entry.approved_at) : ""}`
-                : entry?.approval_status === "rejected"
-                  ? `Rejected${entry.approval_note ? `: ${entry.approval_note}` : ""}`
-                  : "Not approved"}
-            </Step>
+                <Step
+                  state={entry?.approval_status === "approved" ? "done" : entry?.approval_status === "rejected" ? "warn" : "pending"}
+                  title="Hours approved"
+                >
+                  {entry?.approval_status === "approved"
+                    ? `${hoursText(entry.approved_hours)} approved ${entry.approved_at ? formatDateTime(entry.approved_at) : ""}`
+                    : entry?.approval_status === "rejected"
+                      ? `Rejected${entry.approval_note ? `: ${entry.approval_note}` : ""}`
+                      : "Not approved"}
+                </Step>
 
-            <Step
-              state={entry && ["exported", "submitted", "processed"].includes(entry.payroll_status) ? "done" : entry?.payroll_status === "error" ? "warn" : "pending"}
-              title="Payroll"
-            >
-              {STAGE_HELP[stage]}
-              {entry?.payroll_batch_id ? ` · batch ${entry.payroll_batch_id}` : ""}
-              {entry?.payroll_external_ref ? ` · ref ${entry.payroll_external_ref}` : ""}
-            </Step>
+                <Step
+                  state={entry && ["exported", "submitted", "processed"].includes(entry.payroll_status) ? "done" : entry?.payroll_status === "error" ? "warn" : "pending"}
+                  title="Payroll"
+                >
+                  {STAGE_HELP[stage]}
+                  {entry?.payroll_batch_id ? ` · batch ${entry.payroll_batch_id}` : ""}
+                  {entry?.payroll_external_ref ? ` · ref ${entry.payroll_external_ref}` : ""}
+                </Step>
+              </>
+            ) : null}
           </ol>
         </Panel>
       </div>
 
       <div className={styles.stack}>
-        {worker ? (
+        {worker && canAccessPayroll ? (
           <Panel
             title="Worked hours & payroll"
             description="Scheduled time is what was booked; payroll uses approved actual hours only."
@@ -481,115 +503,119 @@ export default async function ShiftDetailPage({ params }: { params: Promise<{ id
           )}
         </Panel>
 
-        <Panel
-          title="Retailer invoice"
-          description="Generate, preview, download and email the PDF invoice for this completed shift."
-          action={{ href: "/super-admin/invoices", label: "All invoices" }}
-        >
-          {existingInvoice ? (
-            <div className={styles.stack}>
-              <DefinitionList
-                items={[
-                  [
-                    "Invoice number",
-                    <Link
-                      key="inv"
-                      className={styles.primaryCell}
-                      href={`/super-admin/invoices/${existingInvoice.id}`}
-                    >
-                      #{existingInvoice.invoiceNumber}
-                    </Link>,
-                  ],
-                  ["Retailer / store", existingInvoice.storeName],
-                  ["Retailer email", existingInvoice.contactEmail ?? "—"],
-                  ["Approved hours billed", hoursText(existingInvoice.approvedHours)],
-                  ["Hourly billing rate", `$${existingInvoice.hourlyRate}/hour`],
-                  [
-                    "Total invoice amount",
-                    `${money(existingInvoice.totalCents)} ${existingInvoice.currency}`,
-                  ],
-                  ["Invoice status", existingInvoice.invoiceStatus.toUpperCase()],
-                  [
-                    "Email delivery status",
-                    existingInvoice.emailStatus === "sent"
-                      ? `Sent ${
-                          existingInvoice.emailSentAt
-                            ? formatDateTime(existingInvoice.emailSentAt)
-                            : ""
-                        }`
-                      : existingInvoice.emailStatus,
-                  ],
-                ]}
-              />
-              <GenerateOrManageInvoiceActions
-                shiftId={shift.id}
-                eligible
-                existingInvoice={{
-                  id: existingInvoice.id,
-                  invoiceNumber: existingInvoice.invoiceNumber,
-                  invoiceStatus: existingInvoice.invoiceStatus,
-                  emailStatus: existingInvoice.emailStatus,
-                  emailSentAt: existingInvoice.emailSentAt,
-                  emailSendCount: existingInvoice.emailSendCount,
-                  contactEmail: existingInvoice.contactEmail,
-                }}
-              />
-            </div>
-          ) : invoiceValidation.eligible ? (
-            <div className={styles.stack}>
-              <DefinitionList
-                items={[
-                  ["Retailer / store", invoiceValidation.storeName],
-                  ["Retailer email", invoiceValidation.contactEmail ?? "—"],
-                  ["Worker", invoiceValidation.lineItems.map((l) => l.workerName).join(", ")],
-                  ["Approved hours worked", hoursText(invoiceValidation.approvedHours)],
-                  ["Applicable hourly billing rate", `$${invoiceValidation.hourlyRate}/hour`],
-                  [
-                    "Calculated invoice total",
-                    `${money(invoiceValidation.totalCents)} ${invoiceValidation.currency}`,
-                  ],
-                ]}
-              />
-              <GenerateOrManageInvoiceActions
-                shiftId={shift.id}
-                eligible
-              />
-            </div>
-          ) : (
-            <Notice>
-              <p>
-                <strong>Not eligible for invoice generation yet:</strong>{" "}
-                {invoiceValidation.reason}
-              </p>
-            </Notice>
-          )}
-        </Panel>
+        {canAccessInvoices ? (
+          <Panel
+            title="Retailer invoice"
+            description="Generate, preview, download and email the PDF invoice for this completed shift."
+            action={{ href: "/super-admin/invoices", label: "All invoices" }}
+          >
+            {existingInvoice ? (
+              <div className={styles.stack}>
+                <DefinitionList
+                  items={[
+                    [
+                      "Invoice number",
+                      <Link
+                        key="inv"
+                        className={styles.primaryCell}
+                        href={`/super-admin/invoices/${existingInvoice.id}`}
+                      >
+                        #{existingInvoice.invoiceNumber}
+                      </Link>,
+                    ],
+                    ["Retailer / store", existingInvoice.storeName],
+                    ["Retailer email", existingInvoice.contactEmail ?? "—"],
+                    ["Approved hours billed", hoursText(existingInvoice.approvedHours)],
+                    ["Hourly billing rate", `$${existingInvoice.hourlyRate}/hour`],
+                    [
+                      "Total invoice amount",
+                      `${money(existingInvoice.totalCents)} ${existingInvoice.currency}`,
+                    ],
+                    ["Invoice status", existingInvoice.invoiceStatus.toUpperCase()],
+                    [
+                      "Email delivery status",
+                      existingInvoice.emailStatus === "sent"
+                        ? `Sent ${
+                            existingInvoice.emailSentAt
+                              ? formatDateTime(existingInvoice.emailSentAt)
+                              : ""
+                          }`
+                        : existingInvoice.emailStatus,
+                    ],
+                  ]}
+                />
+                <GenerateOrManageInvoiceActions
+                  shiftId={shift.id}
+                  eligible
+                  existingInvoice={{
+                    id: existingInvoice.id,
+                    invoiceNumber: existingInvoice.invoiceNumber,
+                    invoiceStatus: existingInvoice.invoiceStatus,
+                    emailStatus: existingInvoice.emailStatus,
+                    emailSentAt: existingInvoice.emailSentAt,
+                    emailSendCount: existingInvoice.emailSendCount,
+                    contactEmail: existingInvoice.contactEmail,
+                  }}
+                />
+              </div>
+            ) : invoiceValidation.eligible ? (
+              <div className={styles.stack}>
+                <DefinitionList
+                  items={[
+                    ["Retailer / store", invoiceValidation.storeName],
+                    ["Retailer email", invoiceValidation.contactEmail ?? "—"],
+                    ["Worker", invoiceValidation.lineItems.map((l) => l.workerName).join(", ")],
+                    ["Approved hours worked", hoursText(invoiceValidation.approvedHours)],
+                    ["Applicable hourly billing rate", `$${invoiceValidation.hourlyRate}/hour`],
+                    [
+                      "Calculated invoice total",
+                      `${money(invoiceValidation.totalCents)} ${invoiceValidation.currency}`,
+                    ],
+                  ]}
+                />
+                <GenerateOrManageInvoiceActions
+                  shiftId={shift.id}
+                  eligible
+                />
+              </div>
+            ) : (
+              <Notice>
+                <p>
+                  <strong>Not eligible for invoice generation yet:</strong>{" "}
+                  {invoiceValidation.reason}
+                </p>
+              </Notice>
+            )}
+          </Panel>
+        ) : null}
 
-        <Panel title="Payment record" description="Historical payment from `shift_payments` (if paid prior to Stripe retirement).">
-          {payment ? (
-            <DefinitionList
-              items={[
-                ["Status", payment.status],
-                ["Amount", money(payment.amount_cents)],
-                ["Hours priced", hoursText(payment.hours)],
-                ["Worker gross (scheduled)", money(payment.worker_gross_cents)],
-                ["Platform portion (scheduled)", money(payment.platform_portion_cents)],
-                ["Paid at", payment.paid_at ? formatDateTime(payment.paid_at) : "—"],
-                ["Checkout session", <span className={styles.mono}>{payment.stripe_checkout_session_id}</span>],
-                ["Payment intent", payment.stripe_payment_intent_id ? <span className={styles.mono}>{payment.stripe_payment_intent_id}</span> : "—"],
-              ]}
-            />
-          ) : (
-            <EmptyState
-              title="No payment record"
-              text={
-                shift.payment_status === "legacy"
-                  ? "This shift predates Stripe payments, so no payment was recorded for it."
-                  : "No Stripe Checkout session has been recorded for this shift."
-              }
-            />
-          )}
-        </Panel>
+        {canAccessFinance ? (
+          <Panel title="Payment record" description="Historical payment from `shift_payments` (if paid prior to Stripe retirement).">
+            {payment ? (
+              <DefinitionList
+                items={[
+                  ["Status", payment.status],
+                  ["Amount", money(payment.amount_cents)],
+                  ["Hours priced", hoursText(payment.hours)],
+                  ["Worker gross (scheduled)", money(payment.worker_gross_cents)],
+                  ["Platform portion (scheduled)", money(payment.platform_portion_cents)],
+                  ["Paid at", payment.paid_at ? formatDateTime(payment.paid_at) : "—"],
+                  ["Checkout session", <span className={styles.mono}>{payment.stripe_checkout_session_id}</span>],
+                  ["Payment intent", payment.stripe_payment_intent_id ? <span className={styles.mono}>{payment.stripe_payment_intent_id}</span> : "—"],
+                ]}
+              />
+            ) : (
+              <EmptyState
+                title="No payment record"
+                text={
+                  shift.payment_status === "legacy"
+                    ? "This shift predates Stripe payments, so no payment was recorded for it."
+                    : "No Stripe Checkout session has been recorded for this shift."
+                }
+              />
+            )}
+          </Panel>
+        ) : null}
       </div>
     </>
   );

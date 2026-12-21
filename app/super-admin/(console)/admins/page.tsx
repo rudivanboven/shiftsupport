@@ -3,7 +3,7 @@ import type { Metadata } from "next";
 import { Badge, EmptyState, PageHeader, Panel } from "@/components/ui/Kit";
 import { GrantAdminForm, RevokeAdminForm } from "@/components/super-admin/forms";
 import { Metric, Metrics, Notice } from "@/components/super-admin/ui";
-import { adminDb, requireSuperAdmin } from "@/lib/admin/auth";
+import { adminDb, requireSuperAdminPermission } from "@/lib/admin/auth";
 import { formatDateTime } from "@/lib/format";
 import styles from "@/components/super-admin/Admin.module.css";
 
@@ -22,8 +22,8 @@ interface AdminRow {
 }
 
 export default async function AdminAccessPage() {
-  const me = await requireSuperAdmin();
-  const db = await adminDb();
+  const me = await requireSuperAdminPermission("manage_admins");
+  const db = await adminDb("manage_admins");
 
   const { data, error } = await db
     .from("super_admins")

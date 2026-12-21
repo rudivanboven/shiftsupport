@@ -5,7 +5,7 @@ import { notFound } from "next/navigation";
 import { Badge, EmptyState, PageHeader, Panel } from "@/components/ui/Kit";
 import { GenerateOrManageInvoiceActions } from "@/components/super-admin/InvoiceActions";
 import { DefinitionList, Metric, Metrics, hours as hoursText, money } from "@/components/super-admin/ui";
-import { requireSuperAdmin } from "@/lib/admin/auth";
+import { requireSuperAdminPermission } from "@/lib/admin/auth";
 import { formatDate, formatDateTime } from "@/lib/format";
 import {
   createSupabaseInvoiceRepository,
@@ -22,7 +22,7 @@ export default async function SuperAdminInvoiceDetailPage({
 }: {
   params: Promise<{ id: string }>;
 }) {
-  await requireSuperAdmin();
+  await requireSuperAdminPermission("invoices");
 
   const { id } = await params;
   const repo = createSupabaseInvoiceRepository();

@@ -2,7 +2,7 @@ import "server-only";
 
 import { cache } from "react";
 
-import { adminDb } from "./auth";
+import { adminDb, assertSuperAdmin, hasSuperAdminPermission } from "./auth";
 import { normaliseWallClock, wallClockNow } from "./dates";
 import { grantsAccess } from "@/lib/membership";
 import type {
@@ -232,8 +232,11 @@ const group = <T, K>(items: T[], key: (item: T) => K | null | undefined) => {
 };
 
 export const loadSnapshot = cache(async (): Promise<Snapshot> => {
+  const admin = await assertSuperAdmin();
   const db = await adminDb();
   const warnings: string[] = [];
+  const canAccessFinance = hasSuperAdminPermission(admin, "finance");
+  const canAccessPayroll = hasSuperAdminPermission(admin, "payroll");
 
   const [workers, profiles, stores, storeUsers, shifts, applications, payments, reviews, timeEntries, payrollIds, accepts] =
     await Promise.all([
@@ -247,19 +250,31 @@ export const loadSnapshot = cache(async (): Promise<Snapshot> => {
         "*",
         "created_at", warnings),
       readAll<AdminApplication>(db, "shift_applications", "id,shift_id,worker_id,status,applied_at,reviewed_at,rejection_reason", "applied_at", warnings),
-      readAll<AdminPayment>(db, "shift_payments",
-        "id,shift_id,store_id,stripe_checkout_session_id,stripe_payment_intent_id,amount_cents,currency,status,hours,hourly_rate,worker_gross_cents,platform_portion_cents,paid_at,created_at",
-        "created_at", warnings),
+      canAccessFinance
+        ? readAll<AdminPayment>(db, "shift_payments",
+            "id,shift_id,store_id,stripe_checkout_session_id,stripe_payment_intent_id,amount_cents,currency,status,hours,hourly_rate,worker_gross_cents,platform_portion_cents,paid_at,created_at",
+            "created_at", warnings)
+        : Promise.resolve([] as AdminPayment[]),
       readAll<AdminReview>(db, "reviews", "id,shift_id,reviewer_role,reviewee_role,reviewee_user_id,rating,comment,created_at", "created_at", warnings),
-      readAll<AdminTimeEntry>(db, "shift_time_entries",
-        "id,shift_id,worker_id,actual_start_time,actual_end_time,break_minutes,reported_hours,hours_source,submitted_at,submission_note,approval_status,approved_hours,approved_at,approval_note,worker_hourly_rate,payroll_status,payroll_provider,payroll_batch_id,payroll_exported_at,payroll_submitted_at,payroll_processed_at,payroll_external_ref,payroll_error",
-        "created_at", warnings),
-      readAll<{ worker_id: string; provider: string; external_employee_id: string }>(db, "worker_payroll_identities", "worker_id,provider,external_employee_id", "worker_id", warnings, "provider"),
+      canAccessPayroll
+        ? readAll<AdminTimeEntry>(db, "shift_time_entries",
+            "id,shift_id,worker_id,actual_start_time,actual_end_time,break_minutes,reported_hours,hours_source,submitted_at,submission_note,approval_status,approved_hours,approved_at,approval_note,worker_hourly_rate,payroll_status,payroll_provider,payroll_batch_id,payroll_exported_at,payroll_submitted_at,payroll_processed_at,payroll_external_ref,payroll_error",
+            "created_at", warnings)
+        : Promise.resolve([] as AdminTimeEntry[]),
+      canAccessPayroll
+        ? readAll<{ worker_id: string; provider: string; external_employee_id: string }>(db, "worker_payroll_identities", "worker_id,provider,external_employee_id", "worker_id", warnings, "provider")
+        : Promise.resolve([] as { worker_id: string; provider: string; external_employee_id: string }[]),
       readAll<AdminShiftAccept>(db, "shift_accepts", "shift_id,worker_id,accepted_at", "accepted_at", warnings),
     ]);
 
   // numeric columns come back as strings from PostgREST in some setups
-  for (const s of shifts) s.duration = Number(s.duration) || 0;
+  for (const s of shifts) {
+    s.duration = Number(s.duration) || 0;
+    if (!canAccessFinance) {
+      s.amount_paid_cents = null;
+      s.paid_at = null;
+    }
+  }
   for (const e of timeEntries) {
     e.reported_hours = e.reported_hours === null ? null : Number(e.reported_hours);
     e.approved_hours = e.approved_hours === null ? null : Number(e.approved_hours);

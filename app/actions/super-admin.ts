@@ -2,7 +2,13 @@
 
 import { revalidatePath } from "next/cache";
 
-import { assertSuperAdmin, adminDb, NotAuthorisedError } from "@/lib/admin/auth";
+import {
+  assertSuperAdmin,
+  assertSuperAdminPermission,
+  adminDb,
+  NotAuthorisedError,
+  type SuperAdminPermission,
+} from "@/lib/admin/auth";
 import { normaliseWallClock, parseLocalDateTime, wallClockNow } from "@/lib/admin/dates";
 import { loadSnapshot, payrollStage, workerContact } from "@/lib/admin/snapshot";
 import { getEmailProvider } from "@/lib/email";
@@ -44,9 +50,13 @@ function rpcMessage(error: { code?: string; message: string }) {
   return GENERIC;
 }
 
-async function guard(): Promise<FormState | null> {
+async function guard(requiredPermission?: SuperAdminPermission): Promise<FormState | null> {
   try {
-    await assertSuperAdmin();
+    if (requiredPermission) {
+      await assertSuperAdminPermission(requiredPermission);
+    } else {
+      await assertSuperAdmin();
+    }
     return null;
   } catch (error) {
     if (error instanceof NotAuthorisedError) return { error: "Not authorised." };
@@ -61,7 +71,7 @@ const oneLine = (value: string, max: number) => value.replace(/[\r\n]+/g, " ").t
  * ------------------------------------------------------------------ */
 
 export async function grantSuperAdminAction(_prev: FormState, formData: FormData): Promise<FormState> {
-  const denied = await guard();
+  const denied = await guard("manage_admins");
   if (denied) return denied;
 
   const email = str(formData.get("email")).toLowerCase();
@@ -78,7 +88,7 @@ export async function grantSuperAdminAction(_prev: FormState, formData: FormData
 }
 
 export async function revokeSuperAdminAction(_prev: FormState, formData: FormData): Promise<FormState> {
-  const denied = await guard();
+  const denied = await guard("manage_admins");
   if (denied) return denied;
 
   const userId = str(formData.get("userId"));
@@ -237,7 +247,7 @@ export async function recordMailClientHandoff(
  * ------------------------------------------------------------------ */
 
 export async function recordShiftHoursAction(_prev: FormState, formData: FormData): Promise<FormState> {
-  const denied = await guard();
+  const denied = await guard("payroll");
   if (denied) return denied;
 
   const shiftId = str(formData.get("shiftId"));
@@ -278,7 +288,7 @@ export async function recordShiftHoursAction(_prev: FormState, formData: FormDat
 }
 
 export async function reviewShiftHoursAction(_prev: FormState, formData: FormData): Promise<FormState> {
-  const denied = await guard();
+  const denied = await guard("payroll");
   if (denied) return denied;
 
   const shiftId = str(formData.get("shiftId"));
@@ -319,7 +329,7 @@ export async function reviewShiftHoursAction(_prev: FormState, formData: FormDat
 const MANUAL_STATUSES = new Set(["ready", "submitted", "processed", "error"]);
 
 export async function setPayrollStatusAction(_prev: FormState, formData: FormData): Promise<FormState> {
-  const denied = await guard();
+  const denied = await guard("payroll");
   if (denied) return denied;
 
   const status = str(formData.get("status"));
@@ -351,7 +361,7 @@ export async function setPayrollStatusAction(_prev: FormState, formData: FormDat
 }
 
 export async function setWorkerPayrollIdAction(_prev: FormState, formData: FormData): Promise<FormState> {
-  const denied = await guard();
+  const denied = await guard("payroll");
   if (denied) return denied;
 
   const workerId = str(formData.get("workerId"));
@@ -382,7 +392,7 @@ export async function verifyAdpConnectionAction(
   _prev: FormState,
   _formData: FormData,
 ): Promise<FormState> {
-  const denied = await guard();
+  const denied = await guard("payroll");
   if (denied) return denied;
 
   const status = inspectAdpConfiguration();
@@ -401,7 +411,7 @@ export async function submitPayrollToAdpAction(
   _prev: FormState,
   formData: FormData,
 ): Promise<FormState> {
-  const denied = await guard();
+  const denied = await guard("payroll");
   if (denied) return denied;
 
   const status = inspectAdpConfiguration();
@@ -538,7 +548,7 @@ export async function generateRetailerInvoiceAction(
   _prev: InvoiceActionState,
   formData: FormData,
 ): Promise<InvoiceActionState> {
-  const denied = await guard();
+  const denied = await guard("invoices");
   if (denied) return denied;
 
   const shiftId = str(formData.get("shiftId"));
@@ -577,7 +587,7 @@ export async function sendRetailerInvoiceEmailAction(
   _prev: InvoiceActionState,
   formData: FormData,
 ): Promise<InvoiceActionState> {
-  const denied = await guard();
+  const denied = await guard("invoices");
   if (denied) return denied;
 
   const invoiceId = str(formData.get("invoiceId"));

@@ -17,7 +17,7 @@ import {
 import { PAGE_SIZE } from "@/lib/admin/config";
 import { instantInRange, parseRange } from "@/lib/admin/dates";
 import { moneyTotals, paidPayments, paymentSplit, rangeMetrics, summarise } from "@/lib/admin/metrics";
-import { requireSuperAdmin } from "@/lib/admin/auth";
+import { requireSuperAdminPermission } from "@/lib/admin/auth";
 import { loadSnapshot, workerContact } from "@/lib/admin/snapshot";
 import { formatDate, formatDateTime } from "@/lib/format";
 import { PLATFORM_HOURLY_PORTION, RETAILER_HOURLY_RATE, WORKER_HOURLY_RATE } from "@/lib/pricing";
@@ -34,7 +34,7 @@ export default async function FinancePage({
 }) {
   // Authorise before touching any data: the layout renders in parallel with
   // the page, so the page cannot rely on the layout's guard having run.
-  await requireSuperAdmin();
+  await requireSuperAdminPermission("finance");
 
   const params = await searchParams;
   const range = parseRange(params, "30d");

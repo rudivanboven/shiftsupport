@@ -18,7 +18,7 @@ import {
   searchText,
 } from "@/components/super-admin/ui";
 import { PAGE_SIZE } from "@/lib/admin/config";
-import { requireSuperAdmin } from "@/lib/admin/auth";
+import { requireSuperAdminPermission } from "@/lib/admin/auth";
 import { loadSnapshot, retailerContact, workerContact } from "@/lib/admin/snapshot";
 import { formatDate, formatDateTime, formatTime } from "@/lib/format";
 import { validateShiftForInvoice } from "@/lib/invoices/core";
@@ -110,7 +110,7 @@ export default async function SuperAdminInvoicesPage({
     page?: string;
   }>;
 }) {
-  await requireSuperAdmin();
+  await requireSuperAdminPermission("invoices");
 
   const params = await searchParams;
   const tab = params.tab === "completed-shifts" ? "completed-shifts" : "invoices";

@@ -25,6 +25,7 @@ export default async function SuperAdminConsoleLayout({ children }: { children: 
       adminName={admin.fullName ?? admin.email.split("@")[0]}
       adminEmail={admin.email}
       isPrimary={admin.isPrimary}
+      permissions={admin.permissions}
     >
       {children}
     </AdminShell>

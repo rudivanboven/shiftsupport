@@ -23,7 +23,7 @@ import {
 } from "@/components/super-admin/ui";
 import { PAGE_SIZE } from "@/lib/admin/config";
 import { STAGE_HELP, STAGE_LABELS, STAGE_TONES } from "@/lib/admin/labels";
-import { requireSuperAdmin } from "@/lib/admin/auth";
+import { requireSuperAdminPermission } from "@/lib/admin/auth";
 import { loadSnapshot, payrollStage, workerContact, type PayrollStage } from "@/lib/admin/snapshot";
 import { formatDate, formatDateTime } from "@/lib/format";
 import { inspectAdpConfiguration } from "@/lib/payroll";
@@ -54,7 +54,7 @@ export default async function PayrollPage({
 }) {
   // Authorise before touching any data: the layout renders in parallel with
   // the page, so the page cannot rely on the layout's guard having run.
-  await requireSuperAdmin();
+  await requireSuperAdminPermission("payroll");
 
   const params = await searchParams;
   const snapshot = await loadSnapshot();

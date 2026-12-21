@@ -1,6 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
 
-import { getSuperAdmin } from "@/lib/admin/auth";
+import { getSuperAdmin, hasSuperAdminPermission } from "@/lib/admin/auth";
 import { loadSnapshot, payrollStage, workerContact } from "@/lib/admin/snapshot";
 import { payrollCsv, type PayrollLine } from "@/lib/payroll";
 import { createClient } from "@/lib/supabase/server";
@@ -26,7 +26,9 @@ const back = (request: NextRequest, query: string) =>
 
 export async function POST(request: NextRequest) {
   const admin = await getSuperAdmin();
-  if (!admin) return new NextResponse("Not found", { status: 404 });
+  if (!admin || !hasSuperAdminPermission(admin, "payroll")) {
+    return new NextResponse("Not found", { status: 404 });
+  }
 
   // Route handlers get no server-action origin check, so do it here.
   const origin = request.headers.get("origin");

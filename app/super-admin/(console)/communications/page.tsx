@@ -15,7 +15,7 @@ import {
   searchText,
 } from "@/components/super-admin/ui";
 import { PAGE_SIZE } from "@/lib/admin/config";
-import { adminDb, requireSuperAdmin } from "@/lib/admin/auth";
+import { adminDb, hasSuperAdminPermission, requireSuperAdmin } from "@/lib/admin/auth";
 import { retailerRows, workerRows } from "@/lib/admin/people";
 import { loadSnapshot } from "@/lib/admin/snapshot";
 import { getEmailProvider } from "@/lib/email";
@@ -134,7 +134,8 @@ export default async function CommunicationsPage({
 }) {
   // Authorise before touching any data: the layout renders in parallel with
   // the page, so the page cannot rely on the layout's guard having run.
-  await requireSuperAdmin();
+  const admin = await requireSuperAdmin();
+  const canAccessInvoices = hasSuperAdminPermission(admin, "invoices");
 
   const params = await searchParams;
   const snapshot = await loadSnapshot();
@@ -156,13 +157,15 @@ export default async function CommunicationsPage({
         )
         .order("created_at", { ascending: false })
         .limit(500),
-      db
-        .from("retailer_invoice_email_logs")
-        .select(
-          "id,invoice_id,invoice_number,recipient_email,subject,status,provider,provider_message_id,error,sent_by,created_at",
-        )
-        .order("created_at", { ascending: false })
-        .limit(500),
+      canAccessInvoices
+        ? db
+            .from("retailer_invoice_email_logs")
+            .select(
+              "id,invoice_id,invoice_number,recipient_email,subject,status,provider,provider_message_id,error,sent_by,created_at",
+            )
+            .order("created_at", { ascending: false })
+            .limit(500)
+        : Promise.resolve({ data: [], error: null }),
     ]);
 
   // Lookup maps so automated welcome/reminder rows link cleanly to Worker or Store detail pages
@@ -183,7 +186,9 @@ export default async function CommunicationsPage({
 
   const manualRows: UnifiedCommunicationRow[] = (
     (adminCommsRes.data ?? []) as AdminCommunicationDbRow[]
-  ).map((row) => {
+  )
+    .filter((row) => canAccessInvoices || !row.subject?.includes("ShiftSupport Invoice"))
+    .map((row) => {
     const isAdminWorkerAlert =
       row.recipient_type === "other" &&
       Boolean(row.subject?.startsWith("New Worker Registration"));
