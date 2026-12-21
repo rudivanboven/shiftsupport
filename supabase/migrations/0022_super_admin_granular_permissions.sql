@@ -41,7 +41,7 @@
 --         - `review_shift_hours` (requires `can_access_payroll()`)
 --         - `set_payroll_status` (requires `can_access_payroll()`)
 --         - `set_worker_payroll_identity` (requires `can_access_payroll()`)
---         - `admin_log_action` (gates `payroll.*` & `export.retailer_invoice*`)
+--         - `admin_log_action` (preserves `shift.*`, gates `payroll.*`, `export.payroll*` & `export.retailer_invoice*`)
 --         - `grant_super_admin` (defaults new secondary admins to restricted)
 --         - Adds Primary-only `update_super_admin_permissions()` RPC (audited).
 --
@@ -589,7 +589,8 @@ begin
 end;
 $$;
 
--- 4e. `admin_log_action`: gate `payroll.*` and `export.retailer_invoice*` by capability.
+-- 4e. `admin_log_action`: preserve migration 0019 `shift.*` prefix and gate
+--     `payroll.*`, `export.payroll*`, and `export.retailer_invoice*` by capability.
 create or replace function public.admin_log_action(
   p_action      text,
   p_target_type text default null,
@@ -607,11 +608,12 @@ begin
   end if;
 
   if p_action is null
-     or p_action !~ '^(email|communication|payroll|export|view|note)\.[a-z_.]{1,60}$' then
+     or p_action !~ '^(email|communication|payroll|export|view|note|shift)\.[a-z_.]{1,60}$' then
     raise exception 'Invalid audit action.' using errcode = '22023';
   end if;
 
-  if p_action like 'payroll.%' and not public.can_access_payroll() then
+  if (p_action like 'payroll.%' or p_action like 'export.payroll%')
+     and not public.can_access_payroll() then
     raise exception 'Not authorised.' using errcode = '42501';
   end if;
 
