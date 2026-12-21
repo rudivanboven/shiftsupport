@@ -294,3 +294,49 @@ test("8. Migration 0022 enforces DB-level columns, Primary-only constraint, RLS 
   assert.match(sql, /revoke all on function public\.submit_shift_hours[\s\S]*?from public, anon/i);
   assert.match(sql, /revoke all on function public\.grant_super_admin[\s\S]*?from public, anon/i);
 });
+
+test("9. Migration 0022 admin_log_action preserves migration 0019 shift.* prefix and gates export.payroll% on payroll permission", async () => {
+  const [sql0019, sql0022] = await Promise.all([
+    readFile(
+      new URL("../supabase/migrations/0019_super_admin_shift_management.sql", import.meta.url),
+      "utf8",
+    ),
+    readFile(
+      new URL("../supabase/migrations/0022_super_admin_granular_permissions.sql", import.meta.url),
+      "utf8",
+    ),
+  ]);
+
+  const regex0019 = sql0019.match(/p_action\s+!~\s+'([^']+)'/i);
+  const regex0022 = sql0022.match(/create or replace function public\.admin_log_action[\s\S]*?p_action\s+!~\s+'([^']+)'/i);
+  assert.ok(regex0019, "Migration 0019 must define admin_log_action action regex");
+  assert.ok(regex0022, "Migration 0022 must define admin_log_action action regex");
+
+  // Migration 0022 must not drop any prefix allowed by Migration 0019 (including `shift`)
+  assert.equal(regex0022[1], regex0019[1]);
+
+  const allowedPattern = new RegExp(regex0022[1]);
+  assert.equal(allowedPattern.test("shift.updated"), true);
+  assert.equal(allowedPattern.test("shift.visibility_changed"), true);
+  assert.equal(allowedPattern.test("shift.deleted"), true);
+  assert.equal(allowedPattern.test("export.payroll_csv"), true);
+  assert.equal(allowedPattern.test("export.retailer_invoice_generated"), true);
+  assert.equal(allowedPattern.test("payroll.hours_approved"), true);
+  assert.equal(allowedPattern.test("access.super_admin_granted"), false);
+
+  // Extract admin_log_action body from Migration 0022 and verify capability gates
+  const fnMatch = sql0022.match(
+    /create or replace function public\.admin_log_action\([\s\S]*?\$\$;$/m,
+  );
+  assert.ok(fnMatch, "Migration 0022 must contain admin_log_action function body");
+  const fnBody = fnMatch[0];
+
+  assert.match(
+    fnBody,
+    /if\s+\(p_action like 'payroll\.%'\s+or\s+p_action like 'export\.payroll%'\)\s+and not public\.can_access_payroll\(\)\s+then/i,
+  );
+  assert.match(
+    fnBody,
+    /if\s+p_action like 'export\.retailer_invoice%'\s+and not public\.can_access_invoices\(\)\s+then/i,
+  );
+});
