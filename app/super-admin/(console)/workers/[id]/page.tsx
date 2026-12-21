@@ -13,7 +13,7 @@ import {
   money,
 } from "@/components/super-admin/ui";
 import { MEMBERSHIP_LABELS, MEMBERSHIP_TONES, workerRows } from "@/lib/admin/people";
-import { requireSuperAdmin } from "@/lib/admin/auth";
+import { hasSuperAdminPermission, requireSuperAdmin } from "@/lib/admin/auth";
 import { loadSnapshot, payrollStage, workerRating } from "@/lib/admin/snapshot";
 import { SHIFT_STATUS, STAGE_LABELS, STAGE_TONES } from "@/lib/admin/labels";
 import { formatDate, formatDateTime, formatTime } from "@/lib/format";
@@ -24,7 +24,9 @@ export const metadata: Metadata = { title: "Worker | Operations Control Center" 
 export default async function WorkerDetailPage({ params }: { params: Promise<{ id: string }> }) {
   // Authorise before touching any data: the layout renders in parallel with
   // the page, so the page cannot rely on the layout's guard having run.
-  await requireSuperAdmin();
+  const admin = await requireSuperAdmin();
+  const canAccessPayroll = hasSuperAdminPermission(admin, "payroll");
+  const canAccessFinance = hasSuperAdminPermission(admin, "finance");
 
   const { id } = await params;
   const snapshot = await loadSnapshot();
@@ -71,7 +73,9 @@ export default async function WorkerDetailPage({ params }: { params: Promise<{ i
         <Metric label="Applications" value={row.applications} hint={`${row.pendingApplications} pending`} />
         <Metric label="Hired shifts" value={row.hired} />
         <Metric label="Completed" value={row.completed} />
-        <Metric label="Approved payroll hours" value={hoursText(approvedHours || null)} hint="Across all shifts" />
+        {canAccessPayroll ? (
+          <Metric label="Approved payroll hours" value={hoursText(approvedHours || null)} hint="Across all shifts" />
+        ) : null}
         <Metric
           label="Rating"
           value={row.ratingAverage === null ? "—" : row.ratingAverage.toFixed(1)}
@@ -93,7 +97,14 @@ export default async function WorkerDetailPage({ params }: { params: Promise<{ i
           />
         </Panel>
 
-        <Panel title="Membership" description="Written only by Stripe-verified state.">
+        <Panel
+          title="Membership"
+          description={
+            canAccessFinance
+              ? "Written only by Stripe-verified state."
+              : "Worker marketplace membership state."
+          }
+        >
           <DefinitionList
             items={[
               ["Status", <Badge tone={MEMBERSHIP_TONES[row.membership]}>{MEMBERSHIP_LABELS[row.membership]}</Badge>],
@@ -101,8 +112,26 @@ export default async function WorkerDetailPage({ params }: { params: Promise<{ i
               ["Started", row.membershipStartedAt ? formatDate(row.membershipStartedAt) : "—"],
               ["Renews / expires", row.membershipExpiresAt ? formatDate(row.membershipExpiresAt) : row.membership === "complimentary" ? "No expiry" : "—"],
               ["Cancels at period end", row.cancelAtPeriodEnd ? "Yes" : "No"],
-              ["Stripe subscription", row.hasStripeSubscription ? <span className={styles.mono}>{worker.stripe_subscription_id}</span> : "None"],
-              ["Stripe customer", worker.stripe_customer_id ? <span className={styles.mono}>{worker.stripe_customer_id}</span> : "None"],
+              ...(canAccessFinance
+                ? ([
+                    [
+                      "Stripe subscription",
+                      row.hasStripeSubscription ? (
+                        <span className={styles.mono}>{worker.stripe_subscription_id}</span>
+                      ) : (
+                        "None"
+                      ),
+                    ],
+                    [
+                      "Stripe customer",
+                      worker.stripe_customer_id ? (
+                        <span className={styles.mono}>{worker.stripe_customer_id}</span>
+                      ) : (
+                        "None"
+                      ),
+                    ],
+                  ] as [string, React.ReactNode][])
+                : []),
             ]}
           />
         </Panel>
@@ -121,9 +150,9 @@ export default async function WorkerDetailPage({ params }: { params: Promise<{ i
                     <th>Store</th>
                     <th>Date</th>
                     <th className={styles.num}>Scheduled</th>
-                    <th className={styles.num}>Approved</th>
+                    {canAccessPayroll ? <th className={styles.num}>Approved</th> : null}
                     <th>Status</th>
-                    <th>Payroll</th>
+                    {canAccessPayroll ? <th>Payroll</th> : null}
                   </tr>
                 </thead>
                 <tbody>
@@ -146,13 +175,17 @@ export default async function WorkerDetailPage({ params }: { params: Promise<{ i
                           </span>
                         </td>
                         <td className={styles.num}>{hoursText(shift.duration)}</td>
-                        <td className={styles.num}>{hoursText(entry?.approved_hours ?? null)}</td>
+                        {canAccessPayroll ? (
+                          <td className={styles.num}>{hoursText(entry?.approved_hours ?? null)}</td>
+                        ) : null}
                         <td>
                           <Badge tone={status.tone}>{status.label}</Badge>
                         </td>
-                        <td>
-                          <Badge tone={STAGE_TONES[stage]}>{STAGE_LABELS[stage]}</Badge>
-                        </td>
+                        {canAccessPayroll ? (
+                          <td>
+                            <Badge tone={STAGE_TONES[stage]}>{STAGE_LABELS[stage]}</Badge>
+                          </td>
+                        ) : null}
                       </tr>
                     );
                   })}
@@ -230,13 +263,15 @@ export default async function WorkerDetailPage({ params }: { params: Promise<{ i
             )}
           </Panel>
 
-          <Panel title="Payroll mapping" description="ADP handles worker payroll. No bank or tax details are stored in this app.">
-            <WorkerPayrollIdForm workerId={id} value={row.payrollEmployeeId} />
-            <p className={`${styles.metricHint} ${styles.noteAfter}`}>
-              Approved hours to date: <strong>{hoursText(approvedHours || null)}</strong> · gross at $20/hour:{" "}
-              <strong>{money(Math.round(approvedHours * 20 * 100))}</strong>
-            </p>
-          </Panel>
+          {canAccessPayroll ? (
+            <Panel title="Payroll mapping" description="ADP handles worker payroll. No bank or tax details are stored in this app.">
+              <WorkerPayrollIdForm workerId={id} value={row.payrollEmployeeId} />
+              <p className={`${styles.metricHint} ${styles.noteAfter}`}>
+                Approved hours to date: <strong>{hoursText(approvedHours || null)}</strong> · gross at $20/hour:{" "}
+                <strong>{money(Math.round(approvedHours * 20 * 100))}</strong>
+              </p>
+            </Panel>
+          ) : null}
         </div>
       </div>
     </>

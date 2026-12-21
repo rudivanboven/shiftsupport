@@ -3,7 +3,8 @@ import type { Metadata } from "next";
 import { Badge, EmptyState, PageHeader, Panel } from "@/components/ui/Kit";
 import { FilterBar, Metric, Metrics, Pagination, SearchFilter, SelectFilter, matchesSearch, paginate, searchText } from "@/components/super-admin/ui";
 import { PAGE_SIZE } from "@/lib/admin/config";
-import { adminDb, requireSuperAdmin } from "@/lib/admin/auth";
+import { adminDb, hasSuperAdminPermission, requireSuperAdmin } from "@/lib/admin/auth";
+import { canViewAuditAction } from "@/lib/admin/permissions";
 import { formatDateTime } from "@/lib/format";
 import styles from "@/components/super-admin/Admin.module.css";
 
@@ -53,7 +54,10 @@ export default async function AuditPage({
 }) {
   // Authorise before touching any data: the layout renders in parallel with
   // the page, so the page cannot rely on the layout's guard having run.
-  await requireSuperAdmin();
+  const admin = await requireSuperAdmin();
+  const canManageAdmins = hasSuperAdminPermission(admin, "manage_admins");
+  const canAccessPayroll = hasSuperAdminPermission(admin, "payroll");
+  const canAccessInvoices = hasSuperAdminPermission(admin, "invoices");
 
   const params = await searchParams;
   const db = await adminDb();
@@ -64,7 +68,9 @@ export default async function AuditPage({
     .order("created_at", { ascending: false })
     .limit(1000);
 
-  const all = (data ?? []) as AuditRow[];
+  const all = ((data ?? []) as AuditRow[]).filter((row) =>
+    canViewAuditAction(admin.permissions, row.action),
+  );
   const q = searchText(params.q);
 
   const filtered = all.filter((row) => {
@@ -84,9 +90,13 @@ export default async function AuditPage({
 
       <Metrics tone="neutral">
         <Metric label="Entries" value={all.length} hint="Most recent 1,000" />
-        <Metric label="Access changes" value={all.filter((r) => r.action.startsWith("access.")).length} />
+        {canManageAdmins ? (
+          <Metric label="Access changes" value={all.filter((r) => r.action.startsWith("access.")).length} />
+        ) : null}
         <Metric label="Shift actions" value={all.filter((r) => r.action.startsWith("shift.")).length} />
-        <Metric label="Payroll actions" value={all.filter((r) => r.action.startsWith("payroll.")).length} />
+        {canAccessPayroll ? (
+          <Metric label="Payroll actions" value={all.filter((r) => r.action.startsWith("payroll.")).length} />
+        ) : null}
         <Metric label="Communications" value={all.filter((r) => r.action.startsWith("communication.")).length} />
       </Metrics>
 
@@ -98,11 +108,11 @@ export default async function AuditPage({
           value={params.area}
           options={[
             { value: "", label: "All" },
-            { value: "access", label: "Admin access" },
+            ...(canManageAdmins ? [{ value: "access", label: "Admin access" }] : []),
             { value: "shift", label: "Shift management" },
-            { value: "payroll", label: "Payroll & hours" },
+            ...(canAccessPayroll ? [{ value: "payroll", label: "Payroll & hours" }] : []),
             { value: "communication", label: "Communications" },
-            { value: "export", label: "Exports" },
+            ...(canAccessInvoices ? [{ value: "export", label: "Exports" }] : []),
           ]}
         />
       </FilterBar>

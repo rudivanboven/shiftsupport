@@ -503,18 +503,18 @@ test("11. Super Admin authorization and database RLS guards for invoices", async
     /values \('retailer-invoices', 'retailer-invoices', false\)/i,
   );
 
-  // PDF route, pages, and actions enforce Super Admin authentication
+  // PDF route, pages, and actions enforce Super Admin authentication + invoices permission
   assert.match(pdfRoute, /const admin = await getSuperAdmin\(\)/);
-  assert.match(pdfRoute, /if \(!admin\)/);
-  assert.match(invoicesPage, /await requireSuperAdmin\(\)/);
-  assert.match(invoiceDetailPage, /await requireSuperAdmin\(\)/);
+  assert.match(pdfRoute, /if \(!admin \|\| !hasSuperAdminPermission\(admin, "invoices"\)\)/);
+  assert.match(invoicesPage, /await requireSuperAdminPermission\("invoices"\)/);
+  assert.match(invoiceDetailPage, /await requireSuperAdminPermission\("invoices"\)/);
   assert.match(
     superAdminActions,
-    /export async function generateRetailerInvoiceAction[\s\S]*?const denied = await guard\(\)/,
+    /export async function generateRetailerInvoiceAction[\s\S]*?const denied = await guard\("invoices"\)/,
   );
   assert.match(
     superAdminActions,
-    /export async function sendRetailerInvoiceEmailAction[\s\S]*?const denied = await guard\(\)/,
+    /export async function sendRetailerInvoiceEmailAction[\s\S]*?const denied = await guard\("invoices"\)/,
   );
 });
 

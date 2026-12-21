@@ -7,7 +7,7 @@ import ContactActions from "@/components/super-admin/ContactActions";
 import { DefinitionList, Metric, Metrics, hours as hoursText, money } from "@/components/super-admin/ui";
 import { PAYMENT_STATUS, SHIFT_STATUS } from "@/lib/admin/labels";
 import { retailerRows } from "@/lib/admin/people";
-import { requireSuperAdmin } from "@/lib/admin/auth";
+import { hasSuperAdminPermission, requireSuperAdmin } from "@/lib/admin/auth";
 import { loadSnapshot, storeRating, workerContact } from "@/lib/admin/snapshot";
 import { formatDate, formatDateTime, formatTime } from "@/lib/format";
 import styles from "@/components/super-admin/Admin.module.css";
@@ -17,7 +17,8 @@ export const metadata: Metadata = { title: "Retailer | Operations Control Center
 export default async function RetailerDetailPage({ params }: { params: Promise<{ id: string }> }) {
   // Authorise before touching any data: the layout renders in parallel with
   // the page, so the page cannot rely on the layout's guard having run.
-  await requireSuperAdmin();
+  const admin = await requireSuperAdmin();
+  const canAccessFinance = hasSuperAdminPermission(admin, "finance");
 
   const { id } = await params;
   const snapshot = await loadSnapshot();
@@ -63,10 +64,14 @@ export default async function RetailerDetailPage({ params }: { params: Promise<{
 
       <Metrics tone="retailers">
         <Metric label="Shifts posted" value={row.shiftsPosted} />
-        <Metric label="Paid" value={row.paidShifts} hint={`${row.draftShifts} awaiting payment`} />
+        {canAccessFinance ? (
+          <Metric label="Paid" value={row.paidShifts} hint={`${row.draftShifts} awaiting payment`} />
+        ) : null}
         <Metric label="Open" value={row.openShifts} />
         <Metric label="Completed" value={row.completedShifts} />
-        <Metric label="Total paid" value={money(row.paid.amountCents)} hint={`${row.paid.count} payments`} />
+        {canAccessFinance ? (
+          <Metric label="Total paid" value={money(row.paid.amountCents)} hint={`${row.paid.count} payments`} />
+        ) : null}
         <Metric label="Applicants" value={applications.length} hint={`${pending} pending`} />
         <Metric
           label="Store rating"
@@ -103,7 +108,15 @@ export default async function RetailerDetailPage({ params }: { params: Promise<{
       </div>
 
       <div className={styles.stack}>
-        <Panel title="Shift history" description="Newest first, with the hired worker and payment state." flush>
+        <Panel
+          title="Shift history"
+          description={
+            canAccessFinance
+              ? "Newest first, with the hired worker and payment state."
+              : "Newest first, with the hired worker and status."
+          }
+          flush
+        >
           {shifts.length === 0 ? (
             <EmptyState title="No shifts yet" text="This store has not posted a shift." />
           ) : (
@@ -115,8 +128,8 @@ export default async function RetailerDetailPage({ params }: { params: Promise<{
                     <th>Date</th>
                     <th className={styles.num}>Hours</th>
                     <th>Status</th>
-                    <th>Payment</th>
-                    <th className={styles.num}>Paid</th>
+                    {canAccessFinance ? <th>Payment</th> : null}
+                    {canAccessFinance ? <th className={styles.num}>Paid</th> : null}
                     <th>Hired worker</th>
                     <th className={styles.num}>Applicants</th>
                   </tr>
@@ -145,10 +158,14 @@ export default async function RetailerDetailPage({ params }: { params: Promise<{
                         <td>
                           <Badge tone={status.tone}>{status.label}</Badge>
                         </td>
-                        <td>
-                          <Badge tone={payment.tone}>{payment.label}</Badge>
-                        </td>
-                        <td className={styles.num}>{shift.amount_paid_cents ? money(shift.amount_paid_cents) : "—"}</td>
+                        {canAccessFinance ? (
+                          <td>
+                            <Badge tone={payment.tone}>{payment.label}</Badge>
+                          </td>
+                        ) : null}
+                        {canAccessFinance ? (
+                          <td className={styles.num}>{shift.amount_paid_cents ? money(shift.amount_paid_cents) : "—"}</td>
+                        ) : null}
                         <td>
                           {worker ? (
                             <Link className={styles.primaryCell} href={`/super-admin/workers/${worker.id}`}>
@@ -168,57 +185,59 @@ export default async function RetailerDetailPage({ params }: { params: Promise<{
           )}
         </Panel>
 
-        <Panel title="Payment history" description="Stripe Checkout payments recorded for this store." flush>
-          {payments.length === 0 ? (
-            <EmptyState title="No payments" text="No Stripe payments have been recorded for this store." />
-          ) : (
-            <div className={styles.tableWrap}>
-              <table className={styles.table}>
-                <thead>
-                  <tr>
-                    <th>Paid</th>
-                    <th>Shift</th>
-                    <th className={styles.num}>Amount</th>
-                    <th className={styles.num}>Worker gross</th>
-                    <th className={styles.num}>Platform</th>
-                    <th>Status</th>
-                    <th>Stripe reference</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {payments.map((payment) => {
-                    const shift = snapshot.shiftById.get(payment.shift_id);
-                    return (
-                      <tr key={payment.id}>
-                        <td className={styles.nowrap}>{payment.paid_at ? formatDateTime(payment.paid_at) : "—"}</td>
-                        <td>
-                          {shift ? (
-                            <Link className={styles.primaryCell} href={`/super-admin/shifts/${shift.id}`}>
-                              {shift.task_type}
-                            </Link>
-                          ) : (
-                            "—"
-                          )}
-                        </td>
-                        <td className={styles.num}>{money(payment.amount_cents)}</td>
-                        <td className={styles.num}>{money(payment.worker_gross_cents)}</td>
-                        <td className={styles.num}>{money(payment.platform_portion_cents)}</td>
-                        <td>
-                          <Badge tone={payment.status === "paid" ? "approved" : payment.status === "pending" ? "pending" : "cancelled"}>
-                            {payment.status}
-                          </Badge>
-                        </td>
-                        <td>
-                          <span className={styles.mono}>{payment.stripe_payment_intent_id ?? payment.stripe_checkout_session_id}</span>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </Panel>
+        {canAccessFinance ? (
+          <Panel title="Payment history" description="Stripe Checkout payments recorded for this store." flush>
+            {payments.length === 0 ? (
+              <EmptyState title="No payments" text="No Stripe payments have been recorded for this store." />
+            ) : (
+              <div className={styles.tableWrap}>
+                <table className={styles.table}>
+                  <thead>
+                    <tr>
+                      <th>Paid</th>
+                      <th>Shift</th>
+                      <th className={styles.num}>Amount</th>
+                      <th className={styles.num}>Worker gross</th>
+                      <th className={styles.num}>Platform</th>
+                      <th>Status</th>
+                      <th>Stripe reference</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {payments.map((payment) => {
+                      const shift = snapshot.shiftById.get(payment.shift_id);
+                      return (
+                        <tr key={payment.id}>
+                          <td className={styles.nowrap}>{payment.paid_at ? formatDateTime(payment.paid_at) : "—"}</td>
+                          <td>
+                            {shift ? (
+                              <Link className={styles.primaryCell} href={`/super-admin/shifts/${shift.id}`}>
+                                {shift.task_type}
+                              </Link>
+                            ) : (
+                              "—"
+                            )}
+                          </td>
+                          <td className={styles.num}>{money(payment.amount_cents)}</td>
+                          <td className={styles.num}>{money(payment.worker_gross_cents)}</td>
+                          <td className={styles.num}>{money(payment.platform_portion_cents)}</td>
+                          <td>
+                            <Badge tone={payment.status === "paid" ? "approved" : payment.status === "pending" ? "pending" : "cancelled"}>
+                              {payment.status}
+                            </Badge>
+                          </td>
+                          <td>
+                            <span className={styles.mono}>{payment.stripe_payment_intent_id ?? payment.stripe_checkout_session_id}</span>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </Panel>
+        ) : null}
 
         <Panel title="Reviews from workers">
           {rating.reviews.length === 0 ? (

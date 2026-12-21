@@ -5,6 +5,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 
 import { signOutAction } from "@/app/actions/auth";
+import { hasPermission, type SuperAdminPermission, type SuperAdminPermissions } from "@/lib/admin/permissions";
 import { initialsOf } from "@/lib/format";
 import {
   IconCalendar,
@@ -36,7 +37,15 @@ const IconList = (p: React.SVGProps<SVGSVGElement>) => (
   </svg>
 );
 
-const SECTIONS = [
+interface NavItem {
+  href: string;
+  label: string;
+  Icon: React.ComponentType<React.SVGProps<SVGSVGElement>>;
+  exact?: boolean;
+  requiredPermission?: SuperAdminPermission;
+}
+
+const SECTIONS: { label: string; items: NavItem[] }[] = [
   {
     label: "Overview",
     items: [
@@ -61,9 +70,9 @@ const SECTIONS = [
   {
     label: "Finance",
     items: [
-      { href: "/super-admin/invoices", label: "Invoices", Icon: IconList },
-      { href: "/super-admin/finance", label: "Payments", Icon: IconCash },
-      { href: "/super-admin/payroll", label: "Payroll / ADP", Icon: IconClock },
+      { href: "/super-admin/invoices", label: "Invoices", Icon: IconList, requiredPermission: "invoices" },
+      { href: "/super-admin/finance", label: "Payments", Icon: IconCash, requiredPermission: "finance" },
+      { href: "/super-admin/payroll", label: "Payroll / ADP", Icon: IconClock, requiredPermission: "payroll" },
     ],
   },
   {
@@ -73,7 +82,7 @@ const SECTIONS = [
   {
     label: "Administration",
     items: [
-      { href: "/super-admin/admins", label: "Admin Access", Icon: IconShield },
+      { href: "/super-admin/admins", label: "Admin Access", Icon: IconShield, requiredPermission: "manage_admins" },
       { href: "/super-admin/audit", label: "Audit Log", Icon: IconList },
     ],
   },
@@ -83,11 +92,13 @@ export default function AdminShell({
   adminName,
   adminEmail,
   isPrimary,
+  permissions,
   children,
 }: {
   adminName: string;
   adminEmail: string;
   isPrimary: boolean;
+  permissions: SuperAdminPermissions;
   children: ReactNode;
 }) {
   const pathname = usePathname();
@@ -107,7 +118,16 @@ export default function AdminShell({
     };
   }, [open]);
 
-  const items = SECTIONS.flatMap((s) => s.items);
+  const visibleSections = SECTIONS.map((section) => ({
+    ...section,
+    items: section.items.filter(
+      (item) =>
+        !item.requiredPermission ||
+        hasPermission(permissions, item.requiredPermission),
+    ),
+  })).filter((section) => section.items.length > 0);
+
+  const items = visibleSections.flatMap((s) => s.items);
   const active = items
     .filter((i) => (i.exact ? pathname === i.href : pathname === i.href || pathname.startsWith(`${i.href}/`)))
     .sort((a, b) => b.href.length - a.href.length)[0];
@@ -127,7 +147,7 @@ export default function AdminShell({
 
         <span className={`${shell.roleTag} ${styles.opsTag}`}>Super Admin</span>
 
-        {SECTIONS.map((section) => (
+        {visibleSections.map((section) => (
           <div key={section.label}>
             <p className={shell.navGroupLabel}>{section.label}</p>
             <nav className={shell.nav}>
