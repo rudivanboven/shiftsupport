@@ -4,10 +4,18 @@ import { useActionState } from "react";
 import { updatePassword } from "@/app/actions/auth";
 import { Alert, FormGrid, PasswordInput, SubmitButton } from "@/components/ui/Form";
 import { buttonClass } from "@/components/ui/buttonClass";
+import type { PasswordSetupOtpType } from "@/lib/auth/password-setup";
 import type { FormState } from "@/lib/validation";
 
-export default function ResetPasswordForm({ tokenHash }: { tokenHash?: string }) {
+export default function ResetPasswordForm({
+  tokenHash,
+  tokenType = "recovery",
+}: {
+  tokenHash?: string;
+  tokenType?: PasswordSetupOtpType;
+}) {
   const [state, formAction] = useActionState<FormState, FormData>(updatePassword, {});
+  const isInvite = (state.values?.tokenType ?? tokenType) === "invite";
 
   if (state.success) {
     return (
@@ -26,9 +34,15 @@ export default function ResetPasswordForm({ tokenHash }: { tokenHash?: string })
     return (
       <div style={{ display: "grid", gap: 18, justifyItems: "start" }}>
         <Alert tone="error">{state.error}</Alert>
-        <a className={buttonClass("primary")} href="/forgot-password">
-          Request a new link <span aria-hidden="true">→</span>
-        </a>
+        {isInvite ? (
+          <a className={buttonClass("primary")} href="/super-admin/login">
+            Go to operations sign-in <span aria-hidden="true">→</span>
+          </a>
+        ) : (
+          <a className={buttonClass("primary")} href="/forgot-password">
+            Request a new link <span aria-hidden="true">→</span>
+          </a>
+        )}
       </div>
     );
   }
@@ -43,6 +57,9 @@ export default function ResetPasswordForm({ tokenHash }: { tokenHash?: string })
         {state.error ? <Alert tone="error">{state.error}</Alert> : null}
 
         {sendToken ? <input type="hidden" name="tokenHash" value={tokenHash} /> : null}
+        {sendToken || isInvite ? (
+          <input type="hidden" name="tokenType" value={isInvite ? "invite" : tokenType} />
+        ) : null}
 
         <PasswordInput
           label="New password"
@@ -63,8 +80,11 @@ export default function ResetPasswordForm({ tokenHash }: { tokenHash?: string })
           required
         />
 
-        <SubmitButton block pendingLabel="Updating password…">
-          Update password <span aria-hidden="true">→</span>
+        <SubmitButton
+          block
+          pendingLabel={isInvite ? "Setting password…" : "Updating password…"}
+        >
+          {isInvite ? "Set password" : "Update password"} <span aria-hidden="true">→</span>
         </SubmitButton>
       </FormGrid>
     </form>
