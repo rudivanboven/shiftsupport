@@ -7,6 +7,15 @@ import {
   reconcileAuthenticatedAccount,
   resolveCanonicalRole,
 } from "../lib/auth/reconcile.ts";
+import {
+  EXPIRED_INVITE_LINK,
+  EXPIRED_RECOVERY_LINK,
+  executePasswordSetup,
+  isPasswordSetupCallbackType,
+  parsePasswordSetupOtpType,
+  resolvePostPasswordSetupRedirect,
+} from "../lib/auth/password-setup.ts";
+import { validatePassword } from "../lib/validation.ts";
 
 function createInMemoryAuthRepository(initial = {}) {
   const profiles = new Map((initial.profiles ?? []).map((p) => [p.id, { ...p }]));
@@ -411,4 +420,317 @@ test("7. Auth actions, session guards, callback route, reset-password page, and 
   assert.match(migration0020, /insert into public\.store_users/i);
   assert.match(migration0020, /v_reconcile_time \+ interval '14 days'/i);
   assert.match(migration0020, /not exists \(select 1 from public\.super_admins sa where sa\.user_id = u\.id and sa\.status = 'active'\)/i);
+});
+
+test("8. Invitation & recovery OTP type parsing and post-password-setup Super Admin redirection", () => {
+  // Omitted or explicit recovery preserves existing password-reset links
+  assert.equal(parsePasswordSetupOtpType(undefined), "recovery");
+  assert.equal(parsePasswordSetupOtpType(null), "recovery");
+  assert.equal(parsePasswordSetupOtpType(""), "recovery");
+  assert.equal(parsePasswordSetupOtpType("recovery"), "recovery");
+  assert.equal(parsePasswordSetupOtpType("RECOVERY"), "recovery");
+
+  // Invite links resolve to 'invite'
+  assert.equal(parsePasswordSetupOtpType("invite"), "invite");
+  assert.equal(parsePasswordSetupOtpType(" INVITE "), "invite");
+
+  // Other OTP types are rejected on /reset-password
+  assert.equal(parsePasswordSetupOtpType("signup"), null);
+  assert.equal(parsePasswordSetupOtpType("magiclink"), null);
+  assert.equal(parsePasswordSetupOtpType("bogus"), null);
+
+  // /auth/callback scanner-safe forwarding covers both recovery and invite
+  assert.equal(isPasswordSetupCallbackType("recovery"), true);
+  assert.equal(isPasswordSetupCallbackType("invite"), true);
+  assert.equal(isPasswordSetupCallbackType("signup"), false);
+  assert.equal(isPasswordSetupCallbackType(null), false);
+
+  // Post-setup redirection routes each account class accurately
+  assert.equal(
+    resolvePostPasswordSetupRedirect({ role: "worker", isSuperAdmin: false }),
+    "/worker/dashboard",
+  );
+  assert.equal(
+    resolvePostPasswordSetupRedirect({ role: "retailer", isSuperAdmin: false }),
+    "/retailer/dashboard",
+  );
+  assert.equal(
+    resolvePostPasswordSetupRedirect({ role: null, isSuperAdmin: true }),
+    "/super-admin",
+  );
+  // Role-less invited operations account awaiting grant_super_admin() goes to
+  // /super-admin/login (which auto-redirects to /super-admin once granted), NEVER /worker/login
+  assert.equal(
+    resolvePostPasswordSetupRedirect({ role: null, isSuperAdmin: false }),
+    "/super-admin/login",
+  );
+  assert.equal(
+    resolvePostPasswordSetupRedirect({ role: "admin", isSuperAdmin: false }),
+    "/super-admin/login",
+  );
+});
+
+test("9. Invitation token verification, password setup, retry on consumed token, and Super Admin redirection", async () => {
+  const verifyCalls = [];
+  const passwordUpdates = [];
+  let signOutOthersCalls = 0;
+  let sessionUser = null;
+  let nextVerifyError = null;
+  let nextUpdateError = null;
+  let isGrantedSuperAdmin = false;
+
+  const state = createInMemoryAuthRepository();
+
+  const deps = {
+    validatePassword,
+    onError: () => {},
+    async verifyOtp(params) {
+      verifyCalls.push(params);
+      if (nextVerifyError) return { error: nextVerifyError };
+      sessionUser = {
+        id: "ops-invited-user-1",
+        email: "ops.invitee@shiftsupport.net",
+        app_metadata: { provider: "email" },
+        user_metadata: {},
+      };
+      return { error: null };
+    },
+    async getUser() {
+      return sessionUser;
+    },
+    async updateUserPassword(pw) {
+      passwordUpdates.push(pw);
+      if (nextUpdateError) return { error: nextUpdateError };
+      return { error: null };
+    },
+    async signOutOthers() {
+      signOutOthersCalls += 1;
+    },
+    async resolveRedirectTo(user) {
+      const reconciled = await reconcileAuthenticatedAccount(user, state.repo);
+      return resolvePostPasswordSetupRedirect({
+        role: reconciled.role,
+        isSuperAdmin: isGrantedSuperAdmin || reconciled.isSuperAdmin,
+        hasWorkerRecord: Boolean(reconciled.worker),
+        hasStoreUserRecord: Boolean(reconciled.storeUser),
+      });
+    },
+  };
+
+  // 1. Password mismatch is caught BEFORE verifyOtp so a typo never spends the one-time invite token
+  const mismatch = await executePasswordSetup(
+    {
+      password: "StrongPassword1!",
+      confirmPassword: "DifferentPassword1!",
+      tokenHash: "invite_tok_hash_1",
+      rawTokenType: "invite",
+    },
+    deps,
+  );
+  assert.equal(mismatch.fieldErrors?.confirmPassword, "Passwords do not match.");
+  assert.equal(verifyCalls.length, 0);
+
+  // 2. If updateUser rejects with weak_password after verifyOtp consumed the invite token,
+  //    tokenConsumed='1' and tokenType='invite' are returned so retry uses the active session
+  nextUpdateError = { code: "weak_password", message: "Password is too weak" };
+  const weakAttempt = await executePasswordSetup(
+    {
+      password: "weakpassword",
+      confirmPassword: "weakpassword",
+      tokenHash: "invite_tok_hash_1",
+      rawTokenType: "invite",
+    },
+    deps,
+  );
+  assert.equal(verifyCalls.length, 1);
+  assert.deepEqual(verifyCalls[0], { type: "invite", token_hash: "invite_tok_hash_1" });
+  assert.ok(weakAttempt.fieldErrors?.password);
+  assert.deepEqual(weakAttempt.values, { tokenConsumed: "1", tokenType: "invite" });
+
+  // 3. Subsequent retry without tokenHash uses the established session and redirects
+  //    the role-less operations account to /super-admin/login (not /worker/login)
+  nextUpdateError = null;
+  const retrySuccess = await executePasswordSetup(
+    {
+      password: "StrongOpsPassword2026!",
+      confirmPassword: "StrongOpsPassword2026!",
+      tokenHash: "",
+      rawTokenType: "invite",
+    },
+    deps,
+  );
+  assert.equal(verifyCalls.length, 1); // verifyOtp not called a second time
+  assert.equal(passwordUpdates.at(-1), "StrongOpsPassword2026!");
+  assert.equal(signOutOthersCalls, 1);
+  assert.equal(retrySuccess.success, "Your password has been set.");
+  assert.equal(retrySuccess.redirectTo, "/super-admin/login");
+  assert.equal(state.profiles.size, 0);
+  assert.equal(state.workers.size, 0);
+
+  // 4. When the operations account already has active Super Admin access, redirect goes straight to /super-admin
+  isGrantedSuperAdmin = true;
+  sessionUser = null;
+  const directSuperAdmin = await executePasswordSetup(
+    {
+      password: "AnotherStrongPassword2026!",
+      confirmPassword: "AnotherStrongPassword2026!",
+      tokenHash: "invite_tok_hash_2",
+      rawTokenType: "invite",
+    },
+    deps,
+  );
+  assert.equal(verifyCalls.length, 2);
+  assert.deepEqual(verifyCalls[1], { type: "invite", token_hash: "invite_tok_hash_2" });
+  assert.equal(directSuperAdmin.redirectTo, "/super-admin");
+
+  // 5. Expired or already-used invite token returns invite-specific message and preserves tokenType='invite'
+  sessionUser = null;
+  nextVerifyError = { code: "otp_expired", message: "Token has expired or is invalid" };
+  const expiredInvite = await executePasswordSetup(
+    {
+      password: "ValidPassword123!",
+      confirmPassword: "ValidPassword123!",
+      tokenHash: "expired_invite_hash",
+      rawTokenType: "invite",
+    },
+    deps,
+  );
+  assert.equal(expiredInvite.error, EXPIRED_INVITE_LINK);
+  assert.deepEqual(expiredInvite.values, { linkExpired: "1", tokenType: "invite" });
+});
+
+test("10. Password recovery flow remains preserved for Workers, Retailers, and Super Admins", async () => {
+  const verifyCalls = [];
+  let currentUser = null;
+  let verifyShouldFail = false;
+
+  const workerUser = {
+    id: "worker-rec-1",
+    email: "worker@shiftsupport.test",
+    app_metadata: { role: "worker" },
+    user_metadata: { full_name: "Worker One", role: "worker" },
+  };
+  const retailerUser = {
+    id: "retailer-rec-1",
+    email: "retailer@shiftsupport.test",
+    app_metadata: { role: "retailer" },
+    user_metadata: { full_name: "Retailer One", role: "retailer", store_name: "Corner Shop" },
+  };
+
+  const state = createInMemoryAuthRepository();
+
+  const makeDeps = (targetUser) => ({
+    validatePassword,
+    onError: () => {},
+    async verifyOtp(params) {
+      verifyCalls.push(params);
+      if (verifyShouldFail) return { error: { code: "otp_expired", message: "Expired" } };
+      currentUser = targetUser;
+      return { error: null };
+    },
+    async getUser() {
+      return currentUser;
+    },
+    async updateUserPassword() {
+      return { error: null };
+    },
+    async signOutOthers() {},
+    async resolveRedirectTo(user) {
+      const reconciled = await reconcileAuthenticatedAccount(user, state.repo);
+      return resolvePostPasswordSetupRedirect({
+        role: reconciled.role,
+        isSuperAdmin: reconciled.isSuperAdmin,
+        hasWorkerRecord: Boolean(reconciled.worker),
+        hasStoreUserRecord: Boolean(reconciled.storeUser),
+      });
+    },
+  });
+
+  // Omitted rawTokenType defaults to 'recovery' and routes Worker to /worker/dashboard
+  const workerReset = await executePasswordSetup(
+    {
+      password: "NewWorkerPassword1!",
+      confirmPassword: "NewWorkerPassword1!",
+      tokenHash: "rec_worker_hash",
+      rawTokenType: "",
+    },
+    makeDeps(workerUser),
+  );
+  assert.deepEqual(verifyCalls[0], { type: "recovery", token_hash: "rec_worker_hash" });
+  assert.equal(workerReset.success, "Your password has been updated.");
+  assert.equal(workerReset.redirectTo, "/worker/dashboard");
+
+  // Explicit 'recovery' routes Retailer to /retailer/dashboard
+  const retailerReset = await executePasswordSetup(
+    {
+      password: "NewRetailerPassword1!",
+      confirmPassword: "NewRetailerPassword1!",
+      tokenHash: "rec_retailer_hash",
+      rawTokenType: "recovery",
+    },
+    makeDeps(retailerUser),
+  );
+  assert.deepEqual(verifyCalls[1], { type: "recovery", token_hash: "rec_retailer_hash" });
+  assert.equal(retailerReset.success, "Your password has been updated.");
+  assert.equal(retailerReset.redirectTo, "/retailer/dashboard");
+
+  // Expired recovery link keeps existing EXPIRED_RECOVERY_LINK message
+  currentUser = null;
+  verifyShouldFail = true;
+  const expiredRecovery = await executePasswordSetup(
+    {
+      password: "NewRetailerPassword1!",
+      confirmPassword: "NewRetailerPassword1!",
+      tokenHash: "expired_rec_hash",
+      rawTokenType: "recovery",
+    },
+    makeDeps(retailerUser),
+  );
+  assert.equal(expiredRecovery.error, EXPIRED_RECOVERY_LINK);
+  assert.deepEqual(expiredRecovery.values, { linkExpired: "1" });
+});
+
+test("11. Scanner-safe Invite User template and route/action wiring preserve signup and recovery flows", async () => {
+  const [inviteTemplate, resetTemplate, callbackRoute, resetPage, resetForm, authActions] =
+    await Promise.all([
+      readFile(new URL("../supabase/email-templates/invite-user.html", import.meta.url), "utf8"),
+      readFile(new URL("../supabase/email-templates/reset-password.html", import.meta.url), "utf8"),
+      readFile(new URL("../app/auth/callback/route.ts", import.meta.url), "utf8"),
+      readFile(new URL("../app/reset-password/page.tsx", import.meta.url), "utf8"),
+      readFile(new URL("../app/reset-password/ResetForm.tsx", import.meta.url), "utf8"),
+      readFile(new URL("../app/actions/auth.ts", import.meta.url), "utf8"),
+    ]);
+
+  // 1. Invite email template uses scanner-safe {{ .TokenHash }} & type=invite, never {{ .ConfirmationURL }}
+  assert.match(
+    inviteTemplate,
+    /\{\{\s*\.SiteURL\s*\}\}\/reset-password\?token_hash=\{\{\s*\.TokenHash\s*\}\}&type=invite/,
+  );
+  assert.doesNotMatch(inviteTemplate, /ConfirmationURL/);
+
+  // 2. Existing reset-password email template remains untouched
+  assert.match(
+    resetTemplate,
+    /\{\{\s*\.SiteURL\s*\}\}\/reset-password\?token_hash=\{\{\s*\.TokenHash\s*\}\}&type=recovery/,
+  );
+
+  // 3. /auth/callback forwards both recovery and invite token_hash links without GET consumption,
+  //    and routes expired invite links away from /worker/login
+  assert.match(callbackRoute, /isPasswordSetupCallbackType\(rawType\)/);
+  assert.match(callbackRoute, /\/reset-password\?type=invite&error=expired_link/);
+
+  // 4. /reset-password and ResetForm pass tokenType and offer /super-admin/login for expired invites
+  assert.match(resetPage, /parsePasswordSetupOtpType\(params\.type\)/);
+  assert.match(resetPage, /href="\/super-admin\/login"/);
+  assert.match(resetPage, /href="\/forgot-password"/);
+  assert.match(resetForm, /name="tokenType"/);
+  assert.match(resetForm, /href="\/super-admin\/login"/);
+  assert.match(resetForm, /href="\/forgot-password"/);
+
+  // 5. updatePassword and continuePathFor delegate through executePasswordSetup and resolvePostPasswordSetupRedirect,
+  //    while preserving Worker and Retailer signup flows
+  assert.match(authActions, /executePasswordSetup/);
+  assert.match(authActions, /resolvePostPasswordSetupRedirect/);
+  assert.match(authActions, /export async function signUpWorker/);
+  assert.match(authActions, /export async function signUpRetailer/);
 });

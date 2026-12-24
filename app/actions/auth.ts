@@ -5,6 +5,10 @@ import { revalidatePath } from "next/cache";
 
 import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
+import {
+  executePasswordSetup,
+  resolvePostPasswordSetupRedirect,
+} from "@/lib/auth/password-setup";
 import { reconcileUserAccountServer } from "@/lib/auth/reconcile-server";
 import { sendRetailerWelcomeEmail, sendWorkerWelcomeEmail } from "@/lib/email/server";
 import { getSiteUrl } from "@/lib/site";
@@ -563,20 +567,17 @@ export async function requestPasswordReset(
   };
 }
 
-const EXPIRED_LINK =
-  "This reset link has expired or has already been used. Please request a new one.";
-
 /**
- * Sets a new password from a password-reset email.
+ * Sets a new password from a password-reset or account-invitation email.
  *
- * Two ways in, both ending in a Supabase Auth session for the account being
- * recovered:
+ * Two ways in, both ending in a Supabase Auth session for the account:
  *
- *   - `tokenHash` (the branded email template links to
- *     /reset-password?token_hash=…&type=recovery). The one-time token is only
+ *   - `tokenHash` + `tokenType` (`recovery` or `invite`): the branded email
+ *     templates link to `/reset-password?token_hash=…&type=recovery` or
+ *     `/reset-password?token_hash=…&type=invite`. The one-time token is only
  *     verified HERE, when the user submits — so a mail scanner that "clicks"
  *     the link cannot use it up, and it works on any device or browser.
- *   - An existing session, from the older `/auth/callback?code=…` link.
+ *   - An existing session, from an `/auth/callback?code=…` link.
  *
  * Supabase Auth stores and checks the password; nothing here touches roles,
  * profiles or any other account data.
@@ -588,73 +589,53 @@ export async function updatePassword(
   const password = String(formData.get("password") ?? "");
   const confirmPassword = String(formData.get("confirmPassword") ?? "");
   const tokenHash = str(formData.get("tokenHash"));
-
-  const fieldErrors: FieldErrors = {};
-  validatePassword(password, confirmPassword, fieldErrors);
-  // Validated before the token is verified, so a typo never uses up the link.
-  if (Object.keys(fieldErrors).length) return { fieldErrors };
+  const rawTokenType = str(formData.get("tokenType"));
 
   const supabase = await createClient();
 
-  if (tokenHash) {
-    // Signs the browser in as the account the link was issued for — replacing
-    // any other session it held, so the right account's password changes.
-    const { error } = await supabase.auth.verifyOtp({
-      type: "recovery",
-      token_hash: tokenHash,
-    });
-    if (error) {
-      console.error("[updatePassword] verifyOtp:", error.code ?? error.message);
-      return { error: EXPIRED_LINK, values: { linkExpired: "1" } };
-    }
+  const result = await executePasswordSetup(
+    {
+      password,
+      confirmPassword,
+      tokenHash,
+      rawTokenType,
+    },
+    {
+      validatePassword,
+      async verifyOtp({ type, token_hash }) {
+        const { error } = await supabase.auth.verifyOtp({ type, token_hash });
+        return { error };
+      },
+      async getUser() {
+        const { data: userData } = await supabase.auth.getUser();
+        return userData.user ?? null;
+      },
+      async updateUserPassword(nextPassword) {
+        const { error } = await supabase.auth.updateUser({ password: nextPassword });
+        return { error };
+      },
+      async signOutOthers() {
+        await supabase.auth.signOut({ scope: "others" });
+      },
+      async resolveRedirectTo(user) {
+        return continuePathFor(supabase, user);
+      },
+    },
+  );
+
+  if (result.success) {
+    revalidatePath("/", "layout");
   }
 
-  const { data: userData } = await supabase.auth.getUser();
-  if (!userData.user) return { error: EXPIRED_LINK, values: { linkExpired: "1" } };
-
-  const { error } = await supabase.auth.updateUser({ password });
-  if (error) {
-    // The token (if any) is spent now, but the session it created is valid:
-    // the form retries on the session instead of the used token.
-    const retry = tokenHash ? { tokenConsumed: "1" } : undefined;
-    if (error.code === "same_password") {
-      return {
-        fieldErrors: { password: "Choose a password you haven't used for this account before." },
-        values: retry,
-      };
-    }
-    if (error.code === "weak_password") {
-      return {
-        fieldErrors: { password: "That password is too weak. Try a longer one with a mix of characters." },
-        values: retry,
-      };
-    }
-    console.error("[updatePassword] updateUser:", error.code ?? error.message);
-    return {
-      error: "We couldn't update your password. Please try again.",
-      values: retry,
-    };
-  }
-
-  // Anyone still signed in with the old password on another device is
-  // signed out. Best effort: the password itself is already changed.
-  try {
-    await supabase.auth.signOut({ scope: "others" });
-  } catch (signOutError) {
-    console.error("[updatePassword] signOut others:", signOutError);
-  }
-
-  revalidatePath("/", "layout");
-  return {
-    success: "Your password has been updated.",
-    redirectTo: await continuePathFor(supabase, userData.user),
-  };
+  return result;
 }
 
 /**
- * Where the success screen sends the user after a password reset.
+ * Where the success screen sends the user after password reset or invitation setup.
  * Also reconciles any missing profile/worker/retailer records so clicking
  * "Continue" goes straight to their dashboard without bouncing to a login error.
+ * Role-less operations accounts are directed to `/super-admin` (if active) or
+ * `/super-admin/login` (never `/worker/login`).
  */
 async function continuePathFor(
   supabase: Awaited<ReturnType<typeof createClient>>,
@@ -667,31 +648,28 @@ async function continuePathFor(
 ): Promise<string> {
   try {
     const reconciled = await reconcileUserAccountServer(user);
-    if (reconciled.role === "retailer") return "/retailer/dashboard";
-    if (reconciled.role === "worker") return "/worker/dashboard";
-    if (reconciled.isSuperAdmin) return "/super-admin";
+    return resolvePostPasswordSetupRedirect({
+      role: reconciled.role,
+      isSuperAdmin: reconciled.isSuperAdmin,
+      hasWorkerRecord: Boolean(reconciled.worker),
+      hasStoreUserRecord: Boolean(reconciled.storeUser),
+    });
   } catch (err) {
     console.error("[continuePathFor] reconciliation fallback:", err);
   }
 
-  const { data: profile } = await supabase
-    .from("profiles")
-    .select("role")
-    .eq("id", user.id)
-    .maybeSingle();
-  if (profile?.role === "retailer") return "/retailer/dashboard";
+  const [{ data: profile }, { data: worker }, { data: storeUser }, { data: isAdmin }] =
+    await Promise.all([
+      supabase.from("profiles").select("role").eq("id", user.id).maybeSingle(),
+      supabase.from("workers").select("id").eq("auth_user_id", user.id).maybeSingle(),
+      supabase.from("store_users").select("id").eq("auth_user_id", user.id).maybeSingle(),
+      supabase.rpc("is_super_admin"),
+    ]);
 
-  const { data: worker } = await supabase
-    .from("workers")
-    .select("id")
-    .eq("auth_user_id", user.id)
-    .maybeSingle();
-  if (worker || profile?.role === "worker") return "/worker/dashboard";
-
-  // Neither a worker nor a retailer — an operations (Super Admin) login, which
-  // signs in through its own page and keeps its own authorisation checks.
-  const { data: isAdmin } = await supabase.rpc("is_super_admin");
-  if (isAdmin === true) return "/super-admin";
-
-  return "/worker/login";
+  return resolvePostPasswordSetupRedirect({
+    role: (profile?.role as UserRole | undefined) ?? null,
+    isSuperAdmin: isAdmin === true,
+    hasWorkerRecord: Boolean(worker),
+    hasStoreUserRecord: Boolean(storeUser),
+  });
 }
